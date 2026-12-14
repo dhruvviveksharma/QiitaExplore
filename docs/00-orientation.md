@@ -19,13 +19,13 @@ QiitaExplore is a research console that sits in front of the read-only Qiita dat
 
 For product framing, screenshots, and quick-start, see [`README.md`](../README.md). This document set covers the system **as built** — how it works, why it is shaped that way, and where it is going.
 
-> **A note on the README.** It predates authentication and is stale in three specific ways: it lists four agent tools (there are five, one of them a stub), it does not mention the login/session auth system at all, and it says Flask serves the frontend when nginx does. Where this doc set and the README disagree, this doc set is current.
+> **A note on the README.** It predates authentication and is stale in two specific ways: it names four of the agent's tools (global chat has 17, project chat 16), and it does not mention the login/session auth system at all. Where this doc set and the README disagree, this doc set is current.
 
 ---
 
 ## The two Qiitas
 
-**This is the single most important thing to understand before reading anything else.** Two different systems share the name "Qiita". Today QiitaExplore talks to only one of them — classic Qiita — for both its data and its logins; the new platform is where the [roadmap](11-roadmap.md) wants data reads to go.
+**This is the single most important thing to understand before reading anything else.** Two different systems share the name "Qiita". Today QiitaExplore reads all of its data from one of them — classic Qiita — and checks logins against both: classic-Qiita passwords against classic Qiita, qiita-miint tokens against the new platform's `whoami`. The new platform is where the [roadmap](11-roadmap.md) wants data reads to go.
 
 ```mermaid
 flowchart LR
@@ -71,11 +71,11 @@ The new platform's identity provider is **AuthRocket** (via its hosted LoginRock
 
 ## The four subsystems
 
-**Search** ([`04-search.md`](04-search.md)) — Three entry points converge on one parameterized SQL builder. Full-text search scores studies by keyword hits weighted by field (title 3, alias 2, PI 2, abstract 1). Sample-metadata search fans out per-study `EXISTS` probes because Qiita stores each study's sample metadata in its own table, so there is no global index to query. The fanout is bounded, time-limited, and returns partial results rather than failing.
+**Search** ([`04-search.md`](04-search.md)) — Three entry points converge on one parameterized SQL builder. Full-text search scores studies by keyword hits weighted by field (title 30, PI 20, alias 15, abstract 10), plus 25 when the whole query appears in the title and 1000 for an exact study ID; each keyword found in sample metadata adds 1 (`backend/services/relevance.py :: RELEVANCE_WEIGHTS`). Sample-metadata search fans out per-study `EXISTS` probes because Qiita stores each study's sample metadata in its own table, so there is no global index to query. The fanout is bounded, time-limited, and returns partial results rather than failing.
 
-**Agentic chat** ([`05-agent.md`](05-agent.md), [`06-streaming-and-chat.md`](06-streaming-and-chat.md)) — For models that support tool-calling, a loop gives the model five tools and streams its work to the browser as it happens: each tool call and its result render as a card inline, before the final prose arrives. The loop is bounded at four iterations, and `search_studies` is *removed from the tool schema* after its first successful call — the model is mechanically prevented from re-searching, not merely instructed not to.
+**Agentic chat** ([`05-agent.md`](05-agent.md), [`06-streaming-and-chat.md`](06-streaming-and-chat.md)) — A tool-calling loop gives the model 17 tools in global chat (16 in project chat) and streams its work to the browser as it happens: each tool call and its result render as a card inline, before the final prose arrives. The loop is bounded at seven rounds (`stream_agent`'s `max_iters`), and after five completed searches in one message (`SEARCH_CALLS_PER_MESSAGE`) `search_studies` (`search_project_studies` in project chat) is *removed from the tool schema*: the model is mechanically prevented from searching again, not merely instructed not to.
 
-**Curation** ([`appendix-b-sqlite-schema.md`](appendix-b-sqlite-schema.md)) — Projects, chats, and pins live in a local SQLite database, keyed by the user's QiitaExplore `user_id` (bound to one classic-Qiita email). Nothing curational is written back to Qiita. Every mutation updates the UI from the response body rather than triggering a refetch.
+**Curation** ([`appendix-b-sqlite-schema.md`](appendix-b-sqlite-schema.md)) — Projects, chats, and pins live in a local SQLite database, keyed by the user's QiitaExplore `user_id` (bound to one normalized email, proven by either login). Nothing curational is written back to Qiita. Most mutations update the UI from the response body rather than triggering a refetch; creating or deleting a project reloads the project list, and a few sidebar changes don't show until a reload (TKT-110).
 
 **BIOM merge** ([`07-merge-and-biom.md`](07-merge-and-biom.md)) — A workspace holds up to five studies. For each, an artifact is auto-picked or chosen manually; the system validates compatibility, then runs a background job producing a combined BIOM table plus a merged sample-metadata TSV. Two significant caveats apply — see the chapter.
 
@@ -85,11 +85,11 @@ The new platform's identity provider is **AuthRocket** (via its hosted LoginRock
 
 Worth stating once, up front, because it is easy to assume otherwise:
 
-**The LLM never writes SQL.** It fills in typed arguments on a fixed tool schema — `organism`, `body_site`, `condition_or_intervention`, `data_types`, and so on — and Python builders compose parameterized SQL from those arguments. Every value reaches PostgreSQL as a bound parameter.
+**The LLM never writes SQL.** It fills in typed arguments on a fixed tool schema — `organism`, `body_site`, `condition_or_intervention`, `data_types`, and so on — and Python builders compose parameterized SQL from those arguments. Search values reach PostgreSQL as bound parameters.
 
-This makes SQL injection structurally impossible rather than defended against, and it keeps every query bounded by construction (there is no way for the model to emit an unbounded scan). The cost is expressiveness: questions the fixed tool set cannot phrase — aggregates, cross-study joins, arbitrary grouping — cannot be asked. Letting the model author constrained SQL is discussed as future work in [`11-roadmap.md`](11-roadmap.md); it is not what ships today.
+This keeps every query bounded by construction (there is no way for the model to emit an unbounded scan). The cost is expressiveness: questions the fixed tool set cannot phrase — aggregates, cross-study joins, arbitrary grouping — cannot be asked. Letting the model author constrained SQL is discussed as future work in [`11-roadmap.md`](11-roadmap.md); it is not what ships today.
 
-One related trap: the function named `llm_query_to_sql` in `backend/services/llm.py` contains **no LLM call at all**. It is pure regex keyword extraction. The name is a leftover.
+One related trap: `backend/services/llm.py` contains **no LLM call at all**. Its `browse_query_to_sql` (named `llm_query_to_sql` until 2026-08-09) is pure regex keyword extraction for the browse box. The module name is a leftover.
 
 ---
 
@@ -119,7 +119,7 @@ Terms from the Qiita data model, plus terms this codebase invented.
 | Term | Meaning |
 |---|---|
 | **Project** | A user-owned collection of studies, with its own chats. Local to QiitaExplore; never written back to Qiita. **Called a "workspace" everywhere users see it** (since 2026-10-09: menus, buttons, errors, chat refusals, and the workspace chat's system prompt and tool descriptions, so the model says "workspace" too). Code, routes (`/api/projects`, `move-to-project`), tool names (`search_project_studies`) and the SQLite tables keep `project`. Not to be confused with a research project ("American Gut Project"), which the search tool's `project` entity type means. |
-| **Project chat** | A conversation scoped to one project. Uses the agentic path with `PROJECT_TOOL_SCHEMAS` — search/report/pin only against studies currently in that project. |
+| **Project chat** | A conversation scoped to one project. Uses the agentic path with `PROJECT_TOOL_SCHEMAS`: 16 tools — search, report and pin against studies currently in that project, plus the 13 study tools global chat also has (preps, samples, prep graph, files, aggregations, workspaces, export, `resolve_study`). |
 | **Global chat** | A conversation not scoped to any project, searching all of Qiita via `TOOL_SCHEMAS`. |
 | **Pin** | Attaching a study to a chat so its full sample-level detail enters the LLM's context. Capped at 10 per chat. |
 | **Agentic path** | The tool-calling chat implementation used by both stream endpoints (`stream_agent`). |
@@ -144,15 +144,15 @@ Terms from the Qiita data model, plus terms this codebase invented.
 | [`02-authentication.md`](02-authentication.md) | Classic-Qiita login, brute-force limits, sessions, CSRF, tenancy, threat model |
 | [`03-data-access-and-caching.md`](03-data-access-and-caching.md) | Reading classic Qiita, the three cache layers, context budgeting |
 | [`04-search.md`](04-search.md) | The three search paths and the SQL they build |
-| [`05-agent.md`](05-agent.md) | The tool-calling loop and the five tools |
+| [`05-agent.md`](05-agent.md) | The tool-calling loop and its tools |
 | [`06-streaming-and-chat.md`](06-streaming-and-chat.md) | SSE protocol and the segment contract |
 | [`07-merge-and-biom.md`](07-merge-and-biom.md) | Merge workspaces, artifact graphs, jobs |
 | [`08-frontend.md`](08-frontend.md) | The no-build-step React app |
 | [`09-operations.md`](09-operations.md) | Running it, and how failures present |
 | [`10-testing.md`](10-testing.md) | Test tiers and coverage gaps |
 | [`11-roadmap.md`](11-roadmap.md) | Platform migration, blockers, known debt |
-| [`appendix-a-api-reference.md`](appendix-a-api-reference.md) | The HTTP endpoints (74 routes) |
-| [`appendix-b-sqlite-schema.md`](appendix-b-sqlite-schema.md) | All 16 tables and 11 indexes |
+| [`appendix-a-api-reference.md`](appendix-a-api-reference.md) | The HTTP endpoints (76 routes) |
+| [`appendix-b-sqlite-schema.md`](appendix-b-sqlite-schema.md) | All 22 tables and 15 indexes, plus the login limiter's 3 tables |
 | [`appendix-c-agent-tools-and-sse.md`](appendix-c-agent-tools-and-sse.md) | Tool schemas and the SSE event vocabulary |
 | [`appendix-d-configuration.md`](appendix-d-configuration.md) | Every environment variable and tunable |
 

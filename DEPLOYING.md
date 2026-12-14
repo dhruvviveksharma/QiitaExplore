@@ -5,14 +5,15 @@ the exact runbook, and every bug that actually bit us. Written for a future
 agent or person with zero context on what happened — if you're restarting
 this deployment or debugging why it's broken again, start here.
 
-`docs/09-operations.md` documents two deployment topologies for this app:
-production (nginx + gunicorn, both on barnacle) and dev (SSH-tunneled from a
-developer's own Mac). **This is a third topology** — a public-facing static
-host on a machine that is neither barnacle nor the visitor's browser — and
-it isn't documented there. That gap is *why* this broke: the two documented
-topologies both happen to avoid needing a reverse proxy at all (one machine
-does everything, or the tunnel and the browser are the same machine), so
-nothing about this deployment shape had been written down anywhere before.
+**This topology is production** — a public-facing static host on a machine
+that is neither barnacle nor the visitor's browser. `docs/09-operations.md`
+points here for it; it also covers dev (SSH-tunneled from a developer's own
+Mac) and the single-host nginx config (`qiita_explore/nginx.conf`, nginx +
+gunicorn on one machine). At the 2026-08-17 incident only those two were
+written down, and that gap is *why* this broke: both happen to avoid needing
+a reverse proxy on a third machine (one machine does everything, or the
+tunnel and the browser are the same machine), so nothing about this
+deployment shape had been recorded anywhere.
 
 ---
 
@@ -44,7 +45,7 @@ kl-remote:8081  —  Caddy
                                      (bound to 127.0.0.1 since 2026-10-12)
 ```
 
-**Why a reverse proxy is required here, structurally**: in both documented
+**Why a reverse proxy is required here, structurally**: in the other two
 topologies, one machine plays two roles at once (barnacle runs nginx *and*
 gunicorn; a developer's own Mac runs the static server *and* is where the
 SSH tunnel's local port is real). Here, kl-remote is a third, distinct
@@ -150,20 +151,24 @@ Qiita passwords now cross this deployment, so the path in front of gunicorn
 matters in a way it didn't before. Design and threat model:
 `docs/02-authentication.md`.
 
-**Stated plainly:** every password is readable in plaintext by Cloudflare
-(browser TLS ends there) and by anyone with the `kl-user` account on
-kl-remote (Caddy handles the request in plaintext before the SSH tunnel).
-That includes admin-level Qiita accounts — every verified level may log in.
-Pasted qiita-miint tokens take the same path. The prerequisites below close
-what can be closed; they don't change that.
+**Stated plainly:** browser TLS ends at Cloudflare, and Caddy on kl-remote
+handles each request in plaintext before the SSH tunnel. Since PR #16,
+passwords and pasted qiita-miint tokens are sealed in the browser before
+they leave it, so Cloudflare and anyone with the `kl-user` account passively
+see only an envelope they can't open (the key is `QIITA_EXPLORE_LOGIN_KEY`,
+below). Either could still get a secret actively, by changing the page they
+serve — `docs/02-authentication.md` § "Threat model, stated plainly". Every
+verified Qiita level may log in, admin accounts included. The prerequisites
+below close what else can be closed.
 
 ### Prerequisites — do these before the first production restart
 
 1. **HTTPS only, from the browser on.** The Cloudflare → kl-remote hop is a
    Cloudflare Tunnel, so it's encrypted. But on 2026-10-13
    `http://qiita-explore.knight-lab-dev.org/` (and `/api/*`) was served over
-   plain HTTP with no redirect, so a sign-in from an `http://` page would send
-   the password unencrypted before the backend's Origin check refused it. In
+   plain HTTP with no redirect. (Since PR #16 a sign-in page loaded that way
+   refuses to sign in: sealing needs Web Crypto, which browsers offer only
+   on secure pages.) In
    Cloudflare: SSL/TLS → Edge Certificates → **Always Use HTTPS** on, **HSTS**
    on (max-age 6 months; leave include-subdomains and preload off unless every
    `knight-lab-dev.org` subdomain is HTTPS-only), minimum TLS 1.2. Check:

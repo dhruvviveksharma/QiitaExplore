@@ -974,7 +974,7 @@ only call sites here.
 - `qiita_explore/frontend/js/app_render.js`
 - New split files in `qiita_explore/frontend/js/`
 
-**Update (2026-12-14):** the line cap is now 750 (CLAUDE.md); this file is 867 lines and still over it.
+**Update (2026-12-14):** the line cap is now 750 (CLAUDE.md); this file is 862 lines and still over it.
 
 ---
 

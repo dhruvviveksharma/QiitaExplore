@@ -21,7 +21,7 @@ pip install -r qiita_explore/requirements.txt
 
 ## Frontend setup
 
-No build step required. The frontend uses React via Babel standalone loaded from CDN. Just serve the `qiita_explore/frontend/` directory — the Flask dev server does this automatically when you run locally.
+No build step required. The frontend uses React via Babel standalone loaded from CDN. Serve the `qiita_explore/frontend/` directory with any static web server; Flask serves only the API. Locally, point the page at the backend with an `api-base` meta tag (see the note in `qiita_explore/frontend/index.html`); in production Caddy serves the files and proxies `/api` (see [`DEPLOYING.md`](DEPLOYING.md)).
 
 ## Configuration
 
