@@ -270,7 +270,7 @@ Both chats also get thirteen tools over studies, the user's aggregations and wor
 An explicit "study 10317" in the text is used as is. Everything else becomes a picker:
 - matching pins first;
 - then public studies whose title acronym the text uses (a memoized title scan; text search can't find "AGP");
-- then the Browse text search (the fast pass only).
+- then the Browse text SQL alone (`search_studies_with_sql`, without the sample-metadata re-rank).
 
 **`propose_aggregation_add` never writes.** It returns the file filter (data types, plus the per-sample artifacts of the chosen preps), the sample and row counts against the whole study, a suggested target, and why it can't be added (a prep with no per-sample files, or an empty scope). The card's **Add** posts that filter to `POST /api/aggregations/<id>/studies`, which saves it on the study in the same insert.
 
@@ -295,7 +295,7 @@ Each chat can hold one **temporary aggregation**. It is an ordinary aggregation 
 **`add_to_workspace` / `create_workspace` write immediately**, with Undo, like this chat's aggregation.
 - **Dispatch:** before `execute_study_tool`'s membership gate (adding a study the workspace doesn't hold yet is the point), and in `forced_tool.NO_STUDY_TOOLS`.
 - **Which workspace** (case-insensitive, among `list_projects(user_id)`): an exact name; else the single one whose name contains it; several matches are an error the model asks about; no match creates it. `create_workspace` matches exact names only and reuses an existing one, never duplicating. With no name in a workspace chat, the current workspace is the target.
-- **Per study:** public check, "already there", the 20-study cap, then `add_study_to_project` and `enrich_study_in_project` (`helpers/workspace_studies.py`, shared with `POST /api/projects/<id>/studies`, which still runs it in the background).
+- **Per study:** "already there", the 20-study cap, the public check, then `add_study_to_project` and `enrich_study_in_project` (`helpers/workspace_studies.py`, shared with `POST /api/projects/<id>/studies`, which still runs it in the background).
 - **Undo** (`WorkspaceUpdateCard`): `DELETE /api/projects/<id>/studies/<sid>` for each added study; then, if this call created the workspace and it is empty with no chats, `DELETE /api/projects/<id>`. The card patches the sidebar through `ctx.workspaces` (app_state.js), never a reload.
 
 **`export_table`** makes a CSV / TSV the user downloads from the card (`GET /api/chat-exports/<id>.<csv|tsv>`, owner only, `routes/export_routes.py`):

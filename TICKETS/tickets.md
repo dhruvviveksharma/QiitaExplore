@@ -104,7 +104,7 @@ This predates the agentic tool-calling loop. Global chat now uses the OpenAI too
 turn since the compaction anchor, with its tool transcript (`helpers/chat_history.py ::
 prepare_history`), and an LLM summary replaces older turns once they exceed the budget (newest
 `HISTORY_KEEP_VERBATIM_TOKENS` = 20000 kept verbatim, `HISTORY_COMPACTION_RESERVE_TOKENS` = 16384
-reserved). The 10-message cap survives only in the agent harness and `llm_chat`. The default model
+reserved). The 10-message cap survives only in the agent harness and `llm_chat` / `llm_chat_stream` (titles, the `/pin` acknowledgement, the summarizer). The default model
 is now `minimax-m2`; re-test there.
 
 ---
@@ -166,7 +166,7 @@ Everything else in `qiita_db/` (~15 MB, 80+ modules) and `qiita_core/` is dead w
 
 **Update (2026-12-14):** one `TRN` call site remains, `helpers/sample_search.py ::
 _get_candidate_ids`; the other three importers above moved to the pooled helpers. `qiita_core`'s
-`qiita_config` is still imported by `helpers/pg_pool.py` and `helpers/qiita_accounts.py`.
+`qiita_config` is still imported by `helpers/pg_pool.py`, `helpers/qiita_accounts.py` and `helpers/sample_search.py`.
 
 ---
 
@@ -3556,16 +3556,18 @@ requires (`frontend/js/app_state.js`):
 
 ---
 
-## TKT-111: Moving a Chat Drops Its Tool Transcript and Compaction State
+## TKT-111: Moving a Chat Between Scopes Drops Its Tool Transcript and Compaction State
 
 **Severity:** Low
 **Status:** Open
 
 ### Description
 
-Found 2026-12-14. `store/chat_move.py` copies messages without `model_transcript` and doesn't
-carry `compaction_summary`, `compacted_through_id` or `context_usage` to the new chat. A moved
-chat loses its replayable tool exchanges and starts compaction over.
+Found 2026-12-14. A cross-scope move in `store/chat_move.py` (global to project, or out of a
+project) copies messages without `model_transcript` and doesn't carry `compaction_summary`,
+`compacted_through_id` or `context_usage` to the new chat, so the moved chat loses its replayable
+tool exchanges and starts compaction over. A project-to-project move is a single `UPDATE` and keeps
+both.
 
 ### Plan
 
@@ -3587,7 +3589,8 @@ chat loses its replayable tool exchanges and starts compaction over.
 
 Found 2026-12-14. `SEARCH_CALLS_PER_MESSAGE` (5) counts only `search_studies` and
 `search_project_studies` (`helpers/agent.py`). `search_by_sample`, which fans out over up to 200
-studies' sample tables, can be called in every round, so one turn can run up to 7 such fan-outs.
+studies' sample tables, can be called in every round, and several times per round, so one turn can run 7 or more such
+fan-outs.
 
 ### Plan
 

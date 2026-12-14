@@ -307,7 +307,7 @@ messages: [
 
 Both are needed up front. The user's message must appear the instant Enter is pressed. The assistant placeholder must exist before the first SSE frame arrives, because every subsequent streaming update is a mutation of *the last message in the array* — there is no code path that creates the assistant message lazily on first token. It also gives the loading indicator somewhere to live: an assistant message that is `isStreaming` with no content yet renders a loader.
 
-Note the `|| { messages: [], title: userMsg.slice(0, 60) }` fallback. Sending into a chat that is not in the cache creates the entry rather than dropping the message.
+Note the `|| { messages: [], title: truncateTitle(userMsg) }` fallback (`truncateTitle` keeps the first 60 characters). Sending into a chat that is not in the cache creates the entry rather than dropping the message.
 
 ### 2. `patchLast` — the smallest possible streaming update
 
@@ -612,7 +612,7 @@ Stated plainly.
 - **Manual cache-bust versioning.** A forgotten `?v=` bump ships a fix that the developer sees and users do not.
 - ~~`SamplesReportBubble` calls hooks after an early return.~~ Fixed — `frontend/js/components.js :: SamplesReportBubble` no longer returns early, so its hooks always run in the same order.
 - ~~A cancelled stream leaves a permanent spinner.~~ Fixed — Stop's `AbortError` path runs `_finalizeStreamedMessage`, and the server saves the partial turn; see [`06-streaming-and-chat.md`](06-streaming-and-chat.md#cancellation). The `sending` guard also means a new message can't cancel a running stream.
-- **Segment tool results are matched by tool name.** `onSegmentToolResult` marks *every* not-yet-done segment with a matching `name`, so two concurrent calls to the same tool in one turn would both resolve on the first result. Safe while the agent loop is sequential; a latent correctness bug if it ever is not.
+- **Segment tool results are matched by name.** `onSegmentToolResult` marks *every* not-yet-done segment with a matching `name`. That is safe because each name carries the full provider call id (`backend/helpers/agent.py :: _execute_tool_call`, `tool_{name}_{call_id}`), so two calls to the same tool never share one (`tests/agent/test_tool_call_ids.py`).
 - ~~Failed pins diverge silently.~~ Fixed — `mutatePin` rolls a failed pin or unpin back and shows the error (see "The no-refresh pattern" above).
 - **No-refresh gaps.** A few sidebar mutations leave a list stale until a reload (TKT-110); see "Where the rule doesn't hold yet" above.
 

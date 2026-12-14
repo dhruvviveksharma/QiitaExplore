@@ -131,7 +131,7 @@ curl -s http://localhost:8081/api/auth/login-url   # expect: {"url":"<QIITA_PUBL
 page should render directly at `/` (not a directory listing), with two
 cards side by side: "Log in with Qiita" (email + password, with "Forgot
 password?" / "Create a Qiita account" links to qiita.ucsd.edu) and "Log in
-with qiita-miint" (an "Open qiita-miint login ↗" link and a box for the
+with Qiita-Miint" (an "Open Qiita-Miint login ↗" link and a box for the
 `qk_` token). Sign in both ways with the same email (a classic-Qiita
 account, and a qiita-miint account with that email): both must land in the
 same workspaces, chats and aggregations. Send one chat message to confirm
@@ -406,7 +406,7 @@ from. Symptom was subtle: the page loaded, but "Log in with Qiita" and
 "Connect" sat visually disabled because the JS calls that populate them
 (`/api/auth/me`, `/api/auth/login-url`) both failed. (Those were the
 qiita-miint login's controls at the time. Today the page shows two cards,
-and the same failure looks like the cards rendering with "Open qiita-miint
+and the same failure looks like the cards rendering with "Open Qiita-Miint
 login" greyed out and every sign-in failing with "Sign-in failed
 (<status>)", because `/api/auth/me`, `/api/auth/login-url` and the sign-in
 POSTs never reach gunicorn.) **Never use a plain

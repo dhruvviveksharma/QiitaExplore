@@ -58,7 +58,7 @@ Read the dual-authoring section of `06` before changing anything in the streamin
 
 | Document | Still owns | Note |
 |---|---|---|
-| [`README.md`](../README.md) | Product framing, screenshots, quick start | **Stale on architecture.** Names four of the agent's tools (global chat has 17) and predates authentication entirely. Where it disagrees with this set, this set is current. |
+| [`README.md`](../README.md) | Product framing, screenshots, quick start | **Thin on architecture.** Predates authentication: apart from the login variables in its quick start, it doesn't describe the login/session system. Where it disagrees with this set, this set is current. |
 | [`INSTALL.md`](../INSTALL.md) | First-time setup — conda, pip, config file | [`09-operations.md`](09-operations.md) covers running and diagnosing, never setup. |
 | [`CLAUDE.md`](../CLAUDE.md) | Development conventions, the 750-line cap, ticket policy | Its architecture table is a summary; the full model roster is in [`appendix-d`](appendix-d-configuration.md). |
 | [`TICKETS/tickets.md`](../TICKETS/tickets.md) | Full ticket bodies | These docs cite `TKT-0NN` and a one-line impact. Never restated here. |

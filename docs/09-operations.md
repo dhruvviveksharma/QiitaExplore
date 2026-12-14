@@ -163,7 +163,7 @@ One wrinkle: an Anthropic key stored in the SQLite `meta` table (written before 
 | Variable | If missing |
 |---|---|
 | `QIITA_CONFIG_FP` | Unset: the vendored config manager (`qiita_core/configuration_manager.py`) silently falls back to its test config (`localhost` / `qiita_test`), so there is no error, just the wrong database (TKT-113). `start_barnacle.sh` always sets it; pointing at a missing file raises `FileNotFoundError` instead. |
-| `OPENAI_API_KEY` or `API_KEY` | The OpenAI client is built with `api_key=None`; every NRP model call fails at request time. |
+| `OPENAI_API_KEY` or `API_KEY` | `config.py` builds the OpenAI client at import, and it raises `OpenAIError` without a key, so the backend doesn't boot (and unit-test collection fails). |
 | `QIITA_EXPLORE_PUBLIC_ORIGIN` | Every login and connect answers 503 "Login is not configured on this server." (In dev, `QIITA_EXPLORE_ALLOWED_ORIGINS` serves instead.) |
 | `QIITA_CONTROL_PLANE_URL` | With the qiita-miint login on (the default), `config.py` raises `ValueError` at import — the backend won't start. A plain `http://` value does the same unless `QIITA_CONTROL_PLANE_ALLOW_HTTP=true`. |
 | `QIITA_EXPLORE_LIMITER_DB` | Not fatal: the login limiter falls back to a file in the system temp directory. Set it to a path on local disk. |

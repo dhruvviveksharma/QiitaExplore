@@ -187,7 +187,7 @@ Documented where it lives, indexed here.
 | **TKT-114** | Frontend | `style.css` is 1,980 lines, over the same cap | [`08`](08-frontend.md) |
 | **TKT-109** | Data access | The study-header memo caches a miss — a transient Postgres error included — for its full hour, per worker, so a public study can read as "not found or not public" to pins, reports and the study tools until it expires | [`03`](03-data-access-and-caching.md) |
 | **TKT-110** | Frontend | No-refresh gaps in the chat sidebar: a chat removed from a project, moved into the open project, or created on first send doesn't appear in the right list until a reload | [`08`](08-frontend.md) |
-| **TKT-111** | Store | Moving a chat drops its `model_transcript` and compaction state, so it loses its replayable tool exchanges and starts compaction over | [`appendix-a`](appendix-a-api-reference.md) |
+| **TKT-111** | Store | Moving a chat between scopes drops its `model_transcript` and compaction state, so it loses its replayable tool exchanges and starts compaction over | [`appendix-a`](appendix-a-api-reference.md) |
 | **TKT-112** | Agent | `search_by_sample` is outside the per-message search budget, so one turn can run a sample-metadata fan-out every round | [`05`](05-agent.md) |
 | **TKT-113** | Ops | An unset `QIITA_CONFIG_FP` silently falls back to Qiita's test config (`localhost` / `qiita_test`) instead of failing; `start_barnacle.sh` always sets it, so only hand-run scripts are affected | [`09`](09-operations.md) |
 

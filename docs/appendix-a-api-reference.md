@@ -327,7 +327,7 @@ Revokes the session row if present and deletes the cookie. Returns `{"ok": true}
 
 The heaviest read in the app, and the one place the multi-layer `study_detail_cache` is assembled. Returns **404** `{"error": "Study not found or not public"}` when `is_study_public(study_id)` is false, and **500** with `str(e)` if the Qiita fetch raises.
 
-Cache assembly proceeds in four independent stages, each of which can hit or miss separately and writes back on miss:
+Cache assembly proceeds in four stages, each of which can hit or miss and writes back on miss (the samples stage reads the cache only when the preps stage hit):
 
 1. **Preps + artifacts** — from `preps_json` / `artifacts_json`, else `_fetch_study_detail_from_qiita`.
 2. **Artifact graph** — from `artifact_graph_json`. A cached graph is discarded as stale if it has no artifact nodes, if artifact nodes lack a `filepaths`, `visibility` or `paths_v` key, or if job nodes lack `command_params`, then re-fetched via `fetch_artifact_graph`. A failed or empty fetch is returned as `[]` and not cached. Artifact nodes carry `visibility` (`public` / `private` / `sandbox` / `archived`); the study view's chart hides `archived` ones, which Qiita leaves with no parent link.
@@ -650,7 +650,7 @@ Like the project stream, the route hands the turn to `backend/helpers/chat_turn.
 { "kind": "agent_segments", "segments": [ {"type": "text"}, {"type": "tool"} ], "elapsed_s": 14 }
 ```
 
-That matching-by-name rule is worth noting: if the same tool is called twice concurrently, results attach to the earliest open segment rather than to the specific invocation.
+The matching is by segment name, which carries the full provider call id (`tool_{name}_{call_id}`), so each result attaches to its own invocation even when the same tool is called twice.
 
 `done` carries the chat's current title, so the sidebar can show an auto-title. An agent turn that produced segments also re-reads the pin list, so the frontend can sync tool-triggered pins:
 

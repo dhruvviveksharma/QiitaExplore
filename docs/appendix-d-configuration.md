@@ -104,7 +104,7 @@ The cookie names are not configurable; they are `SESSION_COOKIE_NAME` / `DEVICE_
 
 | Name | Default | Consumed by | Effect | Restart? |
 |---|---|---|---|---|
-| `QIITA_EXPERIMENT_DB_PATH` | *computed* — `backend/data/projects.db` | `backend/store/db.py` | Path to the local SQLite store (projects, chats, messages, sessions, caches). `start_barnacle.sh` sources `detect_env.sh`, which resolves the current git branch to `deployment` (master) or `dev` (anything else) and overrides the default to `/ddn_scratch/d4sharma/QiitaExploreDB/{deployment\|dev}/projects.db`, `mkdir -p`ing the parent. | Yes |
+| `QIITA_EXPERIMENT_DB_PATH` | *computed* — `backend/data/projects.db` | `backend/store/db.py` | Path to the local SQLite store (projects, chats, messages, sessions, caches). `start_barnacle.sh` sources `detect_env.sh`, which resolves the current git branch to `deployment` (master) or `dev` (anything else) and sets `QE_DATA_ROOT` to `/ddn_scratch/d4sharma/QiitaExploreDB/{deployment\|dev}`; `start_barnacle.sh` then `mkdir -p`s it and exports `$QE_DATA_ROOT/projects.db`, keeping a value already set. | Yes |
 | `PG_POOL_MIN_CONN` | `1` | `backend/helpers/pg_pool.py` | Minimum connections in the read-only PostgreSQL pool: the ones kept open while idle. | Yes |
 | `PG_POOL_MAX_CONN` | `8` | `backend/helpers/pg_pool.py` | Maximum connections in that pool. This is a per-gunicorn-worker pool; multiply by the worker count for real database load. | Yes |
 
@@ -120,7 +120,7 @@ The `backend/data/` default directory is created at import time by `backend/stor
 
 | Name | Default | Consumed by | Effect | Restart? |
 |---|---|---|---|---|
-| `GLOBAL_SEARCH_SQL_LIMIT_BROAD` | `120` | `backend/routes/study_routes.py`, `backend/services/llm.py` | Row limit for broad text searches, and the Browse grid's row cap for a filters-only search (facets, no keywords). `services/llm.py` clamps its use to `1…150`; `study_routes.py` uses the value as is. | Yes |
+| `GLOBAL_SEARCH_SQL_LIMIT_BROAD` | `120` | `backend/routes/study_routes.py`, `backend/services/llm.py` | Row limit for broad text searches, and the Browse grid's row cap for a filters-only search (facets, no keywords). Either way it reaches `services/study_service.py :: search_studies_with_sql`, which clamps the limit to `1…150`. | Yes |
 | `GLOBAL_SEARCH_SQL_LIMIT_NARROW` | `50` | `backend/services/llm.py` | Row limit for narrow/targeted searches. Same `1…150` clamp. | Yes |
 | `SAMPLE_SEARCH_DEFAULT_CANDIDATES` | `40` | `backend/helpers/agent_tools.py` | How many studies the per-sample metadata probe fans out across in normal mode. | Yes |
 | `SAMPLE_SEARCH_DEEP_CANDIDATES` | `500` | `backend/helpers/agent_tools.py`, `backend/routes/study_routes.py` | Same, in deep-search mode. Selected by the `deep_search` flag. | Yes |
@@ -138,7 +138,7 @@ Sample search is bounded on three independent axes, and all three must be unders
 | `PINNED_CHARS_PER_STUDY` | `60000` | `backend/helpers/pinned_context.py`, `backend/helpers/agent_tools.py` | Characters each inlined pinned study may spend, clamped by `int(context_budget_chars(model) * 0.65) // n_inline` so the constant can't overflow a small context window. Also the size of the text block `get_study_report` / `get_project_study_report` return to the model, which is not clamped. | Yes |
 | `PINNED_INLINE_STUDIES` | `5` | `backend/helpers/pinned_context.py` | How many pinned studies are inlined in full. The rest become one-line manifest entries naming `get_study_report(<id>)` — but only when the caller actually has tools; without them every pinned study is inlined and the budget is split across all of them. | Yes |
 
-**When the clamp fires.** Both chat streams build pinned context with tools, so at most 5 studies are inlined. There the clamp never fires on today's roster: the smallest budget, the Claude models' 672,000 chars, gives 436,800 / 5 = 87,360 per study. The `/pin` acknowledgement is different. It streams without tools (`helpers/pin_flow.py :: stream_pin_flow`), so every pinned study is inlined, up to the 10-pin cap. There the clamp fires at **8 or more pins** on the ~200k-token models — the three Claude models and `minimax-m2`. With 8 pins, a Claude model gets 54,600 chars per study and `minimax-m2` gets 55,965; with 10, 43,680 and 44,772. On `glm-5`, `qwen3-small` and `deepseek-v4-flash` it never fires. (The docstring of `pinned_context.py :: _pinned_per_study_budget` still describes 131k-token models, which no longer exist.)
+**When the clamp fires.** Both chat streams build pinned context with tools, so at most 5 studies are inlined. There the clamp never fires on today's roster: the smallest budget, the Claude models' 672,000 chars, gives 436,800 / 5 = 87,360 per study. The `/pin` acknowledgement is different. It streams without tools (`helpers/pin_flow.py :: stream_pin_flow`), so every pinned study is inlined, up to the 10-pin cap. There the clamp fires at **8 or more pins** on the ~200k-token models — the three Claude models and `minimax-m2`. With 8 pins, a Claude model gets 54,600 chars per study and `minimax-m2` gets 55,965; with 10, 43,680 and 44,772. On `glm-5`, `qwen3-small` and `deepseek-v4-flash` it never fires.
 
 Note that the overall LLM context budget is **not** an environment variable. `backend/config.py :: context_budget_chars` derives it from the selected model's context window — see the model roster.
 
@@ -155,7 +155,7 @@ Note that the overall LLM context budget is **not** an environment variable. `ba
 |---|---|---|---|---|
 | `SEARCH_CALLS_PER_MESSAGE` | `5` | `backend/helpers/agent.py` | Executed `search_studies` / `search_project_studies` calls the model may make per user message; empty-input and crashed calls don't count. Past it, both tools are removed from the schema for the rest of the turn. `search_by_sample` is not counted (TKT-112). | Yes |
 | `LLM_RETRY_MAX` | `3` | `backend/helpers/llm_retry.py` | Attempts per LLM call on a transient error (429, 5xx, connection) — so `3` means at most two retries. There is no retry once the attempt has streamed output. | Yes |
-| `LLM_RETRY_BASE_DELAY_MS` | `2000` | `backend/helpers/llm_retry.py` | The first backoff, doubled for each later one: at the defaults, 2 s, then 4 s. (The comment beside it in `config.py` says "2s -> 4s -> 8s"; three attempts leave room for only two waits.) | Yes |
+| `LLM_RETRY_BASE_DELAY_MS` | `2000` | `backend/helpers/llm_retry.py` | The first backoff, doubled for each later one: at the defaults, 2 s, then 4 s. | Yes |
 | `HISTORY_KEEP_VERBATIM_TOKENS` | `20000` | `backend/helpers/chat_history.py`, `backend/helpers/context_fit.py` | When replayed history has to be compacted, the newest whole turns that fit in this many tokens (at 3.5 chars per token) stay verbatim; older turns are summarized by the same model. The overflow retry in `context_fit.py` keeps a quarter of it. | Yes |
 | `HISTORY_COMPACTION_RESERVE_TOKENS` | `16384` | `backend/helpers/chat_history.py`, `backend/helpers/context_usage.py` | Headroom kept for the turn's own growth. History is compacted once it exceeds the model's context budget minus the system prompt, the study context and this reserve; the composer's context bar marks the same point (`compact_at`). | Yes |
 | `TRANSCRIPT_TOOL_RESULT_CHARS` | `2000` | `backend/helpers/chat_transcript.py`, `backend/helpers/context_fit.py` | Per-tool-result cap in the `model_transcript` saved with each agent turn, which later turns replay; the live turn still sees full results. The overflow retry trims tool results to the same length. | Yes |
@@ -186,7 +186,7 @@ The merge executor is explicitly dev-only. Its module docstring carries a `TODO 
 |---|---|---|---|---|
 | `AGENT_TURN_LOG_FP` | *computed* — `agent_turns.log` beside the SQLite store | `backend/helpers/turn_log.py` | The per-turn lifecycle log: one pipe-delimited line per event (`turn_start`, `tool_fail`, `max_rounds_exhausted`, `synthesis_empty`, `turn_done`, …), greppable by chat id. Append-only and never rotated; an unwritable path disables it with one warning and never breaks a turn. | Yes |
 | `AGENT_DEBUG` | unset | `backend/agent_harness.py` | Any truthy value sets the harness log level to `DEBUG` instead of `INFO`. Exported unconditionally by `run_agent_harness.sh`. Harness only — the gunicorn backend ignores it. | n/a (CLI) |
-| `HARNESS_LOG_FP` | unset | `backend/agent_harness.py` | File the harness tees ANSI-stripped stdout into. `run_agent_harness.sh` sets it to `logs/harness_<timestamp>.log`. | n/a (CLI) |
+| `HARNESS_LOG_FP` | unset → `logs/harness_<timestamp>.log` | `backend/agent_harness.py` | File the harness tees ANSI-stripped stdout into. When unset the harness picks `logs/harness_<timestamp>.log` itself; `run_agent_harness.sh` sets the same shape. | n/a (CLI) |
 | `HARNESS_TEXT_PREVIEW` | `2000` | `backend/agent_harness.py` | Characters of each tool result the harness prints. | n/a (CLI) |
 | `BARNACLE_URL` | `http://localhost:5001` | `backend/tests/e2e/conftest.py` | Base URL the end-to-end test suite points at. Test-only. | n/a (tests) |
 | `QIITA_TEST_MODEL` | unset (the backend's default model) | `backend/tests/e2e/parity_helpers.py` | Model the e2e chat tests send. `run_full_suite.sh --model <id>` exports it. | n/a (tests) |
@@ -227,7 +227,7 @@ The `.env` at `qiita_explore/.env` is gitignored (never committed); each deploym
 | [`E2E_RUN_ID`](#env-E2E_RUN_ID) | Tests | `manual` |
 | [`GLOBAL_SEARCH_SQL_LIMIT_BROAD`](#env-GLOBAL_SEARCH_SQL_LIMIT_BROAD) | Search | `120` |
 | [`GLOBAL_SEARCH_SQL_LIMIT_NARROW`](#env-GLOBAL_SEARCH_SQL_LIMIT_NARROW) | Search | `50` |
-| [`HARNESS_LOG_FP`](#env-HARNESS_LOG_FP) | Debug/harness | unset |
+| [`HARNESS_LOG_FP`](#env-HARNESS_LOG_FP) | Debug/harness | `logs/harness_<timestamp>.log` |
 | [`HARNESS_TEXT_PREVIEW`](#env-HARNESS_TEXT_PREVIEW) | Debug/harness | `2000` |
 | [`HISTORY_COMPACTION_RESERVE_TOKENS`](#env-HISTORY_COMPACTION_RESERVE_TOKENS) | Agent | `16384` |
 | [`HISTORY_KEEP_VERBATIM_TOKENS`](#env-HISTORY_KEEP_VERBATIM_TOKENS) | Agent | `20000` |
@@ -284,7 +284,7 @@ Forty-four names are indexed here (2026-12-14). `QIITA_CONFIG_FP` is read by the
 | [`QIITA_EXPLORE_CLIENT_IP_HEADER`](#env-QIITA_EXPLORE_CLIENT_IP_HEADER) | `""` (safe) | Empty is correct until the proxy chain is fixed — see the trap below. |
 | [`QIITA_BASE_DATA_DIR`](#env-QIITA_BASE_DATA_DIR) | `""` | Silently produces relative artifact paths that resolve against the gunicorn working directory. Fails as "file not found" far from the cause. |
 | [`MERGE_CONDA_ENV`](#env-MERGE_CONDA_ENV) | `qiita` | Names a *local* conda env; the whole merge executor is dev-only by its own TODO. |
-| [`PG_POOL_MAX_CONN`](#env-PG_POOL_MAX_CONN) | `8` | Per gunicorn worker. `start_barnacle.sh` runs 4 workers, so the real ceiling against Qiita's PostgreSQL is 32 connections, plus a separate short-lived `ThreadedConnectionPool` per sample-search call. |
+| [`PG_POOL_MAX_CONN`](#env-PG_POOL_MAX_CONN) | `8` | Per gunicorn worker. `start_barnacle.sh` runs 4 workers, so this pool's ceiling against Qiita's PostgreSQL is 32 connections. Add each worker's classic sign-in pool (`ThreadedConnectionPool(1, 4)`, `helpers/qiita_accounts.py`), the one remaining `TRN` connection (`sample_search._get_candidate_ids`), and a separate short-lived `ThreadedConnectionPool` per sample-search call. |
 | [`QIITA_EXPLORE_COOKIE_SECURE`](#env-QIITA_EXPLORE_COOKIE_SECURE) | `true` (safe) | Correct by default. The trap is setting it `false` for loopback dev and shipping that `.env`. |
 
 **The `QIITA_CONTROL_PLANE_URL` / `QIITA_CONTROL_PLANE_ALLOW_HTTP` trap.** Email is the link to every QiitaExplore account, so whatever answers `whoami` at this URL can name any email and open that account — classic-Qiita ones included. That is why there is no default (an old `http://127.0.0.1:8080` default was a loopback port any other user on a shared host like barnacle2 could bind while the real tunnel was down) and why plain HTTP is refused. Set `QIITA_CONTROL_PLANE_ALLOW_HTTP=true` only when the HTTP channel can't be taken over by anyone else: not a loopback port on a multi-user host, and not a network hop someone else can sit on. If neither https nor a private channel is available, turn the qiita-miint login off (`QIITA_EXPLORE_LOGIN_METHODS=classic`).

@@ -14,7 +14,7 @@ QiitaExplore replaces that manual loop with a local web console that sits in fro
 
 ## Key Features
 
-- **Agentic study chat** — Tool-calling LLM loop (`search_studies`, `get_study_report`, `pin_study`, `search_by_sample`) streams results over SSE as the model works, so you see each tool call and its result rendered inline instead of waiting on a single opaque response.
+- **Agentic study chat** — Tool-calling LLM loop (`search_studies`, `get_study_report`, `pin_study`, `search_by_sample`, plus 13 tools for study detail, aggregations, workspaces and exports) streams results over SSE as the model works, so you see each tool call and its result rendered inline instead of waiting on a single opaque response.
 - **Combined text + sample-metadata search** — Queries expand keyword variants (`mouse` ↔ `mice`, `bacterium` ↔ `bacteria`), auto-detect data types (`shotgun`/`WGS` → `Metagenomic`), and fan out bounded, per-study EXISTS probes across each study's `sample_{id}` JSONB column — so metadata search never triggers a full-table scan.
 - **Project-based curation** — Group studies into projects, hold a running chat scoped to each project's context, and pin individual studies into any chat. Adding a study, starting a chat and pinning update the UI from the response body directly — no page refresh, no re-fetch.
 - **BIOM merge workspace** — Select studies and samples across a merge workspace, validate compatibility, and run a merge job that produces a single combined BIOM artifact you can download.
@@ -39,16 +39,16 @@ QiitaExplore replaces that manual loop with a local web console that sits in fro
 | Local store | SQLite | Projects, chats, and cache tables live entirely on disk next to the app — no separate database service to run for local state. |
 | Source of truth | PostgreSQL (Qiita production schema, read-only) | Studies, preps, and per-study sample metadata are queried directly over pooled psycopg2 connections (`qiita_explore/backend/helpers/pg_pool.py`), configured through the vendored, trimmed Qiita config layer (`qiita_core`) — never written to. |
 | LLM | OpenAI-compatible client → NRP-Nautilus endpoint; Anthropic SDK for Claude | Swappable model roster (`minimax-m2` by default, `qwen3-small`, `deepseek-v4-flash`, `glm-5`, and three Claude models) behind one `get_client` interface; every model gets the same tools through one agent loop (`stream_agent`). |
-| Data processing | pandas, numpy, `biom-format`, `qiita-files` | Standard microbiome tooling for reading/writing BIOM artifacts during merge jobs. |
+| Data processing | `biom-format` (with its `numpy` and `h5py`) | Standard microbiome tooling for reading BIOM artifacts and writing merge results. |
 
 ## Quick Start / Installation
 
 ### Prerequisites
 
-- Python 3.9+ (pinned for the `numpy`/`pandas` versions used here)
+- Python 3.9+ (pinned for the `numpy` version used here)
 - Access to a Qiita PostgreSQL database (read-only credentials are sufficient)
-- Redis reachable (required by the vendored `qiita_core` config layer)
-- A Qiita config file (`[main]`, `[postgres]`, `[redis]` sections)
+- A Qiita config file with `[main]`, `[redis]`, `[postgres]`, `[smtp]`, `[ebi]` and `[portal]` sections — the vendored `qiita_core` refuses a file missing any of them
+- A `[redis]` section in that config file (the vendored `qiita_core` config layer requires it; nothing in QiitaExplore connects to Redis)
 - An NRP-Nautilus API key for the LLM endpoint
 
 ### Clone
@@ -61,8 +61,8 @@ cd qiita-explore
 ### Install dependencies
 
 ```bash
-conda create -n qiita-explore python=3.9
-conda activate qiita-explore
+conda create -n qiita-web python=3.9
+conda activate qiita-web   # start_barnacle.sh activates this name
 pip install -r qiita_explore/requirements.txt
 ```
 
@@ -73,7 +73,8 @@ Copy the example below into a `.env` file (or export the variables directly):
 ```bash
 # .env.example
 
-# Path to your Qiita config file (postgres + redis credentials)
+# Path to your Qiita config file (postgres credentials). start_barnacle.sh
+# exports its own hardcoded path, so edit the script on another host.
 QIITA_CONFIG_FP=/path/to/your/qiita_config.cfg
 
 # NRP-Nautilus LLM API key (either name is accepted)
@@ -81,6 +82,13 @@ OPENAI_API_KEY=your-nrp-nautilus-key
 
 # Optional: override the local SQLite store location
 QIITA_EXPERIMENT_DB_PATH=/path/to/projects.db
+
+# Login. The default methods are classic,miint; with qiita-miint login on, the
+# backend refuses to start until QIITA_CONTROL_PLANE_URL is set (or set
+# QIITA_EXPLORE_LOGIN_METHODS=classic). Sign-in answers 503 until the public
+# origin is set. Full list: docs/appendix-d-configuration.md
+QIITA_CONTROL_PLANE_URL=https://your-qiita-miint-host
+QIITA_EXPLORE_PUBLIC_ORIGIN=https://your-public-origin
 ```
 
 ### Run the app
@@ -115,7 +123,7 @@ flowchart LR
 
     UI -- "fetch / stream" --> Routes
     Routes --> Agent
-    Agent -- "search_studies, get_study_report,<br/>pin_study, search_by_sample" --> Qiita
+    Agent -- "17 tools: search_studies, get_study_report,<br/>pin_study, search_by_sample, study tools" --> Qiita
     Agent -- "streamed tokens + tool events" --> LLM
     Routes --> Local
     Routes --> Cache
@@ -134,7 +142,7 @@ qiita_db/         Vendored, trimmed Qiita DB connection layer (read-only)
 qiita_core/       Vendored, trimmed Qiita config/exceptions
 ```
 
-A request for study data always goes through `study_detail_cache` before hitting Postgres; a chat message enters the agentic tool loop, which streams its tool calls, their results and the model's answer back to the browser over SSE as they're produced.
+A study's detail (preps, artifacts, samples) goes through `study_detail_cache` before hitting Postgres, while search and browse query Postgres directly; a chat message enters the agentic tool loop, which streams its tool calls, their results and the model's answer back to the browser over SSE as they're produced.
 
 ## Contributing & License
 

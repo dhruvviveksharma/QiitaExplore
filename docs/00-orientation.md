@@ -19,7 +19,7 @@ QiitaExplore is a research console that sits in front of the read-only Qiita dat
 
 For product framing, screenshots, and quick-start, see [`README.md`](../README.md). This document set covers the system **as built** — how it works, why it is shaped that way, and where it is going.
 
-> **A note on the README.** It predates authentication and is stale in two specific ways: it names four of the agent's tools (global chat has 17, project chat 16), and it does not mention the login/session auth system at all. Where this doc set and the README disagree, this doc set is current.
+> **A note on the README.** It predates authentication: apart from the login variables in its quick start, it does not describe the login/session auth system. Where this doc set and the README disagree, this doc set is current.
 
 ---
 

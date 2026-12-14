@@ -58,7 +58,7 @@ A sign-in passes through Cloudflare, where TLS ends, and Caddy on kl-remote, whi
 
 **Plain secrets are refused.** A body carrying a plain `password` (login) or `token` (connect) gets **400** "This sign-in page is out of date — reload it.", so a sign-in never succeeds that way. That refusal comes only after the request has crossed Cloudflare and kl-remote, though: a page still open from before this change, or a cached copy of the old `index.html`, does send the secret readable. That's why purging `index.html` from Cloudflare's cache is a required deploy step ([`../DEPLOYING.md`](../DEPLOYING.md)). Web Crypto only exists on `https://` and loopback pages, so on a plain `http://` page the current page stops before anything is sent, with "Sign-in needs a secure connection — open this page over https://."
 
-**The key.** `QIITA_EXPLORE_LOGIN_KEY` (default `<tmp>/qiita_explore-<uid>/login_key.pem`): created on first use, mode 0600, and made by `start_barnacle.sh` before the workers start. Every use checks it on the opened file itself: a regular file, not a symlink, this user's, readable by no one else (mode 0600 enforced), in a real (not symlinked) folder this user owns and no one else can write; otherwise sign-in answers 503. An encrypted or non-RSA-3072 key gets the same 503. One RSA decrypt runs per worker at a time (it holds the GIL); a second request waits at most 0.5 s, then gets **503** "The server is busy" without using its challenge up. It's written beside its final path and linked into place, so racing workers never read half a file. Each worker re-reads it whenever the file changes, so all of them follow the same key. To rotate it, delete the file and restart; a page holding the old key gets a 409 and retries once with the new one.
+**The key.** `QIITA_EXPLORE_LOGIN_KEY` (default `<tmp>/qiita_explore-<uid>/login_key.pem`): created on first use, mode 0600, and made by `start_barnacle.sh` before the workers start. Every use checks it on the opened file itself: a regular file, not a symlink, this user's, with no group or other permission bits (created 0600; any `0o077` bit is refused), in a real (not symlinked) folder this user owns and no one else can write; otherwise sign-in answers 503. An encrypted or non-RSA-3072 key gets the same 503. One RSA decrypt runs per worker at a time (it holds the GIL); a second request waits at most 0.5 s, then gets **503** "The server is busy" without using its challenge up. It's written beside its final path and linked into place, so racing workers never read half a file. Each worker re-reads it whenever the file changes, so all of them follow the same key. To rotate it, delete the file and restart; a page holding the old key gets a 409 and retries once with the new one.
 
 ---
 
@@ -80,7 +80,7 @@ sequenceDiagram
     BE->>L: opening the envelope: mark its challenge used (used_challenges)
     BE->>BE: decrypt · format
     BE->>L: reserve one attempt (BEGIN IMMEDIATE)
-    BE->>PG: SELECT email, password, user_level_id, level<br/>FROM qiita.qiita_user WHERE email = %s
+    BE->>PG: SELECT email, password, user_level_id, user_level.name<br/>FROM qiita.qiita_user JOIN qiita.user_level USING (user_level_id)<br/>WHERE email = %s
     BE->>BE: bcrypt.checkpw(password[:72 bytes], stored hash)
     BE->>L: success: clear this email's counter, remember the browser
     BE->>BE: resolve_user(email, level) → user_id<br/>create_session(password_fp) → raw_token, csrf_token

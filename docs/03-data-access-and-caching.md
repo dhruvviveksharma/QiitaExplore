@@ -50,7 +50,7 @@ Remember from [`01-architecture.md`](01-architecture.md) that the pool is **per 
 
 One live call site remains: `backend/helpers/sample_search.py :: _get_candidate_ids`, the candidate-study lookup. The single-sample metadata fetch in `routes/study_routes.py` now goes through `helpers/study_samples.py :: fetch_sample_fields`, which uses the shared pool.
 
-Every other mention of `TRN` in the backend is a docstring explaining why that module avoids it. Removing this one is the real scope of TKT-007.
+Every other mention of `TRN` in the backend is that file's import or a docstring explaining why a module avoids it. Removing this one is the real scope of TKT-007.
 
 ### Per-call pools
 
