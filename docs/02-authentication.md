@@ -450,7 +450,7 @@ This covers **admin-level Qiita accounts too**: every verified level may log in.
 
 **Guessing.** Classic Qiita has no rate limit and reveals whether an account exists, so QiitaExplore's limits don't protect a password from online guessing; they protect QiitaExplore. QiitaExplore itself reveals nothing: unknown and wrong answer identically, with the same bcrypt cost, and "unverified" is only said after the right password.
 
-**Upstream.** Classic Qiita's OAuth2 password grant issues tokens to unverified users, and `/qiita_db/user/<id>/data/` returns password hashes. Both are notes for the Qiita maintainers, not QiitaExplore code (TKT-101).
+**Upstream.** One issue found in classic Qiita while designing this login is a note for the Qiita maintainers, not QiitaExplore code (TKT-101).
 
 ---
 

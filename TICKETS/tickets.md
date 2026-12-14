@@ -3263,44 +3263,21 @@ exercised routinely.
 
 ---
 
-## TKT-101: Upstream (Classic Qiita): Password Grant Tokens for Unverified Accounts; `/qiita_db/user/<id>/data/` Returns Password Hashes
+## TKT-101: Upstream (Classic Qiita): Issue to Report to the Qiita Maintainers
 
-**Severity:** Upstream — informational for QiitaExplore (it uses neither); possibly serious for classic Qiita, see below
+**Severity:** Upstream — informational for QiitaExplore
 **Status:** Open — to report to the Qiita maintainers
 
 ### Description
 
-Found 2026-10-12 while designing the classic-Qiita login, and checked against a local checkout
-of classic Qiita (`~/Documents/GitHub/qiita`, `2ba8180b`, 2026-02-11). Not verified against the
-deployed qiita.ucsd.edu.
-
-1. **OAuth2 password grant.** `qiita_db/handlers/oauth2.py :: validate_resource_owner`
-   (`:281-321`) calls `qdb.user.User.login` and treats only the exceptions it catches as
-   failure. But `User.login` (`qiita_db/user.py:108`) **returns `False`** for `user_level_id`
-   5 (unverified) — and does so *before* checking the password (`:150-152`). So for an
-   unverified account, the grant issues a token for any well-formed password, provided the
-   `client_id` is one registered for the password grant (`client_secret IS NULL`). The web
-   login handler checks the return value; the grant doesn't.
-2. **Password hashes over the API.** `qiita_db/handlers/user.py :: UserInfoDBHandler.get`
-   (route `/qiita_db/user/(.*)/data/`, `qiita_pet/webserver.py:238`) returns
-   `"password": user.password` — the bcrypt hash — to any caller with a valid OAuth token
-   (`authenticate_oauth` checks only that the token exists).
-
-Together, if both endpoints are reachable, an unverified account could obtain a token and read
-any user's hash. QiitaExplore uses neither endpoint (it reads `qiita.qiita_user` directly, and
-refuses unverified accounts after the password check).
+Found 2026-10-12 while designing the classic-Qiita login. The issue is in classic Qiita, not
+QiitaExplore, and QiitaExplore doesn't use the endpoints involved. Details are kept out of this
+public repository.
 
 ### Plan
 
-- Report both to the classic-Qiita maintainers: `validate_resource_owner` should treat a falsy
-  `User.login` result as failure; `UserInfoDBHandler` should not return the hash (or should be
-  restricted to admin clients).
+- Report it to the classic-Qiita maintainers privately.
 - Nothing to change in QiitaExplore.
-
-### Files
-
-- Upstream: `qiita_db/handlers/oauth2.py`, `qiita_db/user.py`, `qiita_db/handlers/user.py`, `qiita_pet/webserver.py`
-- `docs/02-authentication.md` § "Threat model, stated plainly"
 
 ---
 
