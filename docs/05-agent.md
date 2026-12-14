@@ -29,13 +29,21 @@ Project chat is scoped: `_execute_project_tool` rejects global tool names, `/pin
 
 ```python
 stream_agent(messages, *, system_prompt, model, study_context_text,
-             scope, chat_id, max_iters=4, deep_search=False)
+             scope, chat_id, tools, max_iters=7, deep_search=False,
+             turn_rows=None, user_content=None, history_summary=None,
+             user_id=None, force_tool=None)
     -> Generator[dict, None, None]
 ```
 
+Web turns pass the stored history as `turn_rows` (see [`03-data-access-and-caching.md`](03-data-access-and-caching.md#the-history-window)). `agent_harness.py` and the tests pass `messages` instead.
+
 Keeping SSE formatting out of the agent is what allows `backend/agent_harness.py` — an offline CLI driver — to consume the same generator and print to a terminal. The route is the only place that knows about the wire format.
 
-Seven yield types: `agent_start`, `token`, `reasoning`, `segment_tool_call`, `segment_tool_result`, `step_start`/`step_done` (retry, synthesis, overflow recovery) and `context_usage` (what each LLM request held, for the composer's context bar).
+Nine yield types:
+- `agent_start`, `token`, `reasoning`, `segment_tool_call` and `segment_tool_result`;
+- `step_start` and `step_done`, for retry, synthesis and overflow recovery;
+- `transcript_append`, one normalized tool exchange, which `helpers/chat_turn.py` stores as the turn's `model_transcript`;
+- `context_usage`, what each LLM request held, for the composer's context bar.
 
 A request the provider rejects as too long for the model is compacted and retried once (`helpers/context_fit.py :: OverflowGuard`, wrapped around every LLM call in both loops). See "The context limit" in [`06-streaming-and-chat.md`](06-streaming-and-chat.md).
 
@@ -54,7 +62,7 @@ stateDiagram-v2
         Schema: build active_tools
         note right of Schema
             search_calls_used ≥ SEARCH_CALLS_PER_MESSAGE (5)?
-              yes → search tools removed from the schema
+              yes → budgeted search tools removed from the schema
               no  → all tools
         end note
         Schema --> Stream: chat.completions.create(stream=True)
@@ -100,11 +108,16 @@ def _tools_within_search_budget(tools, search_calls_used):
     return [t for t in tools if t.get("function", t)["name"] not in _BUDGETED_SEARCH_TOOL_NAMES]
 ```
 
-Both loops count *executed* searches — `_execute_tool_call` reports `consumed_search_slot=True` only when a search tool actually ran (an empty-input early return or a crash does not spend a slot). **Once the budget is spent, the search tools cease to exist.** The model is not refused, not scolded, not corrected — the capability is simply absent from the schema it is given on the next round (and a call that slips through anyway short-circuits with "synthesize from the results you have"). There is no failure mode to recover from because there is no failure. The same gating is implemented in the Anthropic path; `tests/agent/test_search_budget.py` pins both the accounting and the schema consequence.
+Both loops count *executed* searches — `_execute_tool_call` reports `consumed_search_slot=True` only when a search tool actually ran (an empty-input early return or a crash does not spend a slot). **Once the budget is spent, the budgeted search tools — `search_studies` and `search_project_studies` (`_BUDGETED_SEARCH_TOOL_NAMES`) — cease to exist.** The model is not refused, not scolded, not corrected — the capability is simply absent from the schema it is given on the next round (and a call that slips through anyway short-circuits with "synthesize from the results you have"). There is no failure mode to recover from because there is no failure. Both loops call the same `_tools_within_search_budget` and `_execute_tool_call`; `tests/agent/test_search_budget.py` pins both the accounting and the schema consequence.
+
+**`search_by_sample` is not counted** (TKT-112). It stays in the schema all turn, and every call is a 200-candidate sample-metadata fan-out.
 
 The general principle: *when a constraint matters, encode it in the interface rather than the instructions.* A prompt rule is a request; a schema mutation is a fact. Everything the model cannot do, it cannot attempt.
 
-The bound this buys is concrete: at most one expensive search per turn, so a turn's latency is bounded by one search plus at most four completions.
+The bound this buys is concrete, with one gap:
+- **At most five budgeted searches per turn** (`SEARCH_CALLS_PER_MESSAGE`).
+- **At most eight completions:** seven rounds (`max_iters=7`; `chat_turn` passes no override) plus one forced-synthesis call.
+- **The gap:** `search_by_sample` calls are bounded only by the rounds.
 
 ### Forced synthesis
 
@@ -117,7 +130,10 @@ if not final_had_synthesis and api_msgs and api_msgs[-1].get("role") == "tool":
 
 If the loop ended on a tool message with no prose, the model is called once more **with no tools at all**, and that response streams as tokens. The user never sees an empty turn.
 
-"No tools" doesn't stop every model from trying: minimax-m2, still wanting to call tools, writes the calls out as text in its own format (`]<]minimax[>[<tool_call>…`), and a server that fails to parse a call in a normal round passes it through the same way. So the synthesis request ends with a note that tools are no longer available, and every streamed reply on the OpenAI path goes through `helpers/tool_markup.py :: MarkupGate`. From the first marker on, the text is dropped: it never reaches the screen, the stored message or the transcript replayed next turn. A turn cut short this way ends with the round-limit note, or "wrote a tool call as text" when it happened in a normal round, and logs `tool_markup_leaked` in `agent_turns.log`.
+"No tools" doesn't stop every model from trying: minimax-m2, still wanting to call tools, writes the calls out as text in its own format (`]<]minimax[>[<tool_call>…`), and a server that fails to parse a call in a normal round passes it through the same way. So the synthesis request ends with a note that tools are no longer available, and every streamed reply on the OpenAI path goes through `helpers/tool_markup.py :: MarkupGate`. From the first marker on, the text is dropped: it never reaches the screen, the stored message or the transcript replayed next turn. A turn cut short this way logs `tool_markup_leaked` in `agent_turns.log`, and the note it ends with depends on where the cut happened:
+- **In synthesis, after the rounds ran out:** the round-limit note ("I ran out of tool rounds…").
+- **In synthesis otherwise:** "The model stopped after its tool calls…".
+- **In a normal round:** "wrote a tool call as text". The exception is a round that showed no text right after tool results; there, forced synthesis follows instead.
 
 Note the interaction with `max_iters`: hitting the ceiling while still requesting tools logs a warning *and* falls into forced synthesis, so exhaustion also degrades into an answer rather than silence.
 
@@ -127,7 +143,7 @@ Note the interaction with `max_iters`: hitting the ceiling while still requestin
 
 ## Two providers, one loop
 
-`get_client(model)` returns `(client, provider)`, and `stream_agent` dispatches to `_stream_anthropic_agent` when the provider is Anthropic. The two implementations are parallel, not shared, because the streaming protocols differ structurally:
+`get_client(model)` returns `(client, provider)`, and `stream_agent` dispatches to `_stream_anthropic_agent` when the provider is Anthropic. The two loops are separate implementations, because the streaming protocols differ structurally:
 
 
 | Concern         | OpenAI / NRP-Nautilus                                          | Anthropic                                                     |
@@ -142,15 +158,24 @@ Note the interaction with `max_iters`: hitting the ceiling while still requestin
 
 `_openai_tools_to_anthropic` performs the schema translation, so tools are declared once in OpenAI format and rewritten on demand.
 
-A third provider would need: schema translation, system-prompt placement, a streaming accumulator for tool arguments, the stop-signal mapping, the tool-result message shape — and both the search-gating and forced-synthesis behaviours, which are currently duplicated rather than factored out. That duplication is the maintenance cost of this design, and it is real: a fix applied to one path can silently miss the other. TKT-032 tracks consolidating it.
+A third provider would need: schema translation, system-prompt placement, a streaming accumulator for tool arguments, the stop-signal mapping, the tool-result message shape — and its own copy of the forced-synthesis block.
+
+Some of the loop is already shared:
+- the search gating (`_tools_within_search_budget`);
+- tool execution (`_execute_tool_call`);
+- the round-limit and fallback notes (`_emit_round_limit_notice`, `_emit_silent_end`).
+
+The stream accumulation and the forced-synthesis block are still duplicated, and the Anthropic path has no `MarkupGate` and no synthesis nudge. That duplication is the maintenance cost of this design, and it is real: a fix applied to one path can silently miss the other. TKT-032 tracks consolidating it.
 
 ---
 
 
 
-## The five tools
+## The core tools
 
-Full schemas in [`appendix-c-agent-tools-and-sse.md`](appendix-c-agent-tools-and-sse.md). What follows is why each is shaped the way it is.
+Global chat has four core tools: `search_studies`, `get_study_report`, `pin_study` and `search_by_sample`. Project chat has three: `search_project_studies`, `get_project_study_report` and `pin_study`. Both also get the thirteen [study detail tools](#study-detail-tools-added-2026-10) below, so global chat offers 17 tools and project chat 16.
+
+Full schemas in [`appendix-c-agent-tools-and-sse.md`](appendix-c-agent-tools-and-sse.md). What follows is why the global ones are shaped the way they are.
 
 ### `search_studies` — typed slots, not a query string
 
@@ -160,7 +185,9 @@ The obvious design is one `query` string. This tool instead offers **six typed a
 
 Two concrete problems drove that.
 
-**Problem one: which terms get dropped.** Terms are pooled by `_collect_terms` in a fixed priority order — the order listed above — deduplicated preserving first occurrence. Downstream, `expand_keyword_variants` caps the result at 80 terms. Because `keywords` is pooled **last**, it is what gets truncated first:
+**Problem one: which terms get dropped.** Terms are pooled by `_collect_terms` in a fixed priority order — the order listed above, then the texts of any `entities` — deduplicated preserving first occurrence. Downstream, `expand_keyword_variants` places every direct term before any variant or synonym, then caps the list at 80. So the cap drops variants and synonyms first, and a direct term only past 80 direct terms.
+
+Slot order bites at the sample probes, which use only the first 10 expanded terms (`_MAX_KEYWORDS_PER_PROBE`; see [`04-search.md`](04-search.md#the-probe)). The slots pooled last, `keywords` and then `entities`, are the first to fall outside that window:
 
 ```mermaid
 flowchart LR
@@ -170,8 +197,10 @@ flowchart LR
     C["condition_or_intervention"] --> P
     PI["project_or_pi"] --> P
     K["keywords<br/><i>catch-all</i>"] --> P
-    P --> E["expand_keyword_variants<br/>· plural/irregular variants<br/>· <b>cap 80</b> ✂"]
+    EN["entities<br/><i>texts</i>"] --> P
+    P --> E["expand_keyword_variants<br/>· direct terms first<br/>· plural/irregular variants<br/>· domain synonyms<br/>· <b>cap 80</b> ✂"]
     E --> S["SQL"]
+    E --> PR["sample probes<br/><b>first 10</b> ✂"]
 
     style K stroke-dasharray: 4 4
 ```
@@ -188,21 +217,17 @@ The scoping prevents a specific bug. A user asking about *"metagenomics research
 
 ### `get_study_report`
 
-Loads full sample-level metadata for one study and **pins it as a side effect** — the model asking for a report is taken as intent to keep that study in context.
-
-The pin routes through `_pin_studies_validated`, so it respects the cap of 10. But the call is wrapped in a bare `except Exception: pass`: **if the cap rejects the pin, nothing is reported.** The report still renders, the study is silently not pinned, and neither the model nor the user learns why. Worth surfacing.
+Loads full sample-level metadata for one study, for this turn only. It **does not pin** the study (`agent_tools.py :: _tool_get_study_report`), and the global system prompt tells the model so. Keeping a study in context is left to `pin_study` or the user's `/pin`.
 
 ### `pin_study`
 
-Explicit pinning, capped at 10 per chat. Reports back which IDs were pinned, which were invalid, and which were rejected — unlike the auto-pin path above.
+Explicit pinning, capped at 10 per chat. Reports back which IDs were pinned, which were invalid, and which were rejected.
 
 ### `search_by_sample`
 
-Structured `{field, value}` filters against sample metadata, for when the user names a field explicitly. Its schema description contrasts it with `search_studies` to steer selection, since the two overlap: `search_studies` always runs a sample probe alongside its text search, so `search_by_sample` is for the case where the *field* is known, not merely the value.
+Structured `{field, value}` filters against sample metadata, for when the user names a field explicitly. Its schema description contrasts it with `search_studies` to steer selection, since the two overlap: `search_studies` always runs a sample probe alongside its text search, so `search_by_sample` is for the case where the *field* is known, not merely the value. It probes up to 200 candidate studies per call and sits outside the search budget (see [The search budget](#the-search-budget)).
 
-### `compute_diversity`
-
-> **Stub.** `_tool_compute_diversity` always returns a message stating that diversity computation is unavailable pending BIOM/OTU ingestion (TKT-010). **It is present in the live tool schema**, so the model can and does call it — consuming an iteration to receive an apology. Removing it from the schema until it is implemented would be strictly better. Tracked in [`11-roadmap.md`](11-roadmap.md).
+There is no diversity tool. The `compute_diversity` stub was removed on 2026-07-15, and building a real one is TKT-010 (see [`11-roadmap.md`](11-roadmap.md)).
 
 ---
 
@@ -231,17 +256,16 @@ Both chats also get thirteen tools over studies, the user's aggregations and wor
 **Rules every one follows.**
 - **Project gate:** in a project chat the study must be in the project. This is checked before any Qiita read. Every study must also be public (`is_study_public`).
 - **Paths:** full server paths reach the model only through `list_artifact_files`, only for public artifacts, and the model must quote them exactly, never edit or build one. No tool opens or reads a file. Paths follow Qiita's `data_directory.subdirectory` rule (`artifact_graph.py`, `qiita_fetch.py`; TKT-082). Before 2026-10-09 the model saw filenames only.
-- **Text size:** capped at 6,000 characters, key facts first. Replayed history keeps only 2,000 per tool result.
+- **Text size:** capped at 6,000 characters (9,000 for `list_artifact_files`, whose full paths are long), key facts first. Replayed history keeps only 2,000 per tool result.
 - **Payloads:** only ids and small scalars. The widget loads its data through the study view's own endpoints and caches. Each payload also carries `result_summary`, the text fallback.
 - **Data source:** preps and graphs come from `helpers/study_detail.py`, the same assembly `/api/studies/<id>/detail` returns.
 - **`user_id`:** threaded `stream_chat_turn` → `stream_agent` → `_execute_tool_call` → `execute_tool`. The aggregation, workspace and export tools read it, and refuse without one (the store would otherwise write to the shared "default" user).
 
 **`resolve_study`** (`helpers/study_resolve.py`) is deliberately cautious. A study is used without asking only when it is the chat's own and the single one that matches the text. "The chat's own" means pinned, or in a project chat any project study. A match is:
 - its id;
-- the title's acronym, or the start of it ("AGP" ↔ "American Gut Project", and "… Australia" too);
-- two or more title or alias words;
-- the PI's surname;
-- or, when the text names nothing ("show me the samples"), the only chat study.
+- the title's (or alias's) acronym, or the start of it ("AGP" ↔ "American Gut Project", and "… Australia" too);
+- two or more of the text's identifying words found in its title, alias or PI surname, or all of them, so a lone word such as "Hadza" is enough;
+- or, when the text names nothing ("show me the samples") or says "pinned" / "this study", the only chat study.
 
 An explicit "study 10317" in the text is used as is. Everything else becomes a picker:
 - matching pins first;
@@ -314,12 +338,14 @@ After the forced rounds every tool is available again and the model comments.
 
 Stated plainly, because the opposite is a reasonable assumption:
 
-**The model never writes SQL.** It emits JSON conforming to a fixed schema. Python reads that JSON and composes parameterized SQL, with every value bound rather than interpolated.
+**The model never writes SQL.** It emits JSON conforming to a fixed schema. Python reads that JSON and composes the SQL from fixed builders. Search values reach PostgreSQL as bound parameters (see [`04-search.md`](04-search.md); the dead `OFFSET` parameter was removed 2026-08-31).
 
-Two properties follow, and the second matters more:
+What follows is that **every result set is bounded in code**:
+- **Limits are clamped by the tool code, not the schema.** The schemas set no `maximum`. The code clamps `search_studies` to 1–10, `search_by_sample` to 1–20 and `search_project_studies` to 1–20.
+- **Candidate sets** for the sample probes are capped at 500 with deep search (global chat always sends it), 200 for `search_by_sample`, and 40 otherwise.
+- **Statement timeouts are partial.** Only the sample-probe pools (15 s) and the classic sign-in pool (5 s) set `statement_timeout`. The shared pool, which runs the text search, has none (TKT-103).
 
-- **Injection is structurally impossible**, not defended against. There is no path from model output to SQL text. The only interpolated values anywhere are table names and `LIMIT`, `int()`-cast and clamped first (see [`04-search.md`](04-search.md); the dead `OFFSET` parameter was removed 2026-08-31).
-- **Every query is bounded by construction.** The tool schema caps `limit` at 20; candidate sets are capped at 40 or 500; statement timeouts are attached at the connection. The model cannot express an unbounded query because the vocabulary contains no way to say it.
+The model cannot ask for an unlimited result set, because the vocabulary contains no way to say it.
 
 The cost is expressiveness. Questions the tool set cannot phrase cannot be asked: *"what is the average sample count per data type"*, *"which PIs publish across the most body sites"*, anything requiring aggregation, grouping, or a join the builders do not implement. Users hit this wall, and the answer today is "that query isn't available."
 
