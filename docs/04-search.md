@@ -74,8 +74,9 @@ What it actually does:
 2. **Bare integers are study-ID candidates, never text keywords.** `550`, `study 550`, `study id 550`, `#550` all reduce to `study_ids = [550]`; with no text keywords left the plan is `id_only`, the WHERE is exactly `s.study_id = ANY(%s)` — no `ILIKE`, no relevance LATERAL — and the route skips the sample-metadata fan-out. (Before 2026-09 "550" was *also* `ILIKE`'d across every abstract, so studies mentioning "5500 samples" scored 10 while study 550 scored 0 on its own text and sorted below them.) A mixed query such as `550 mouse gut` keeps the OR'd exact match and boosts it — see the weights table below.
 3. Decide **broad vs. narrow**. A `_BREADTH_RE` match (`many`, `all`, `several`, `overview`, `comprehensive`, `survey`, `explore`, …) **or** four or more surviving keywords means broad.
 4. Broad → the 6 most informative keywords (`_pick_keywords`), joined with `OR`, limit `GLOBAL_SEARCH_SQL_LIMIT_BROAD` (120). Narrow → the best 2, joined with `AND`, limit `..._NARROW` (50).
-5. A `by <Capitalized Name>` pattern adds a PI name/affiliation clause.
-6. The whole cleaned query (before the narrow trim) is returned as `phrase`, for the title-phrase bonus.
+5. Three patterns name a PI: `by <Name>`, `PI <Name>` and `<Name>'s studies`, each with capitalized words (`_extract_pi_text`). The planner looks the name up with `resolve_pi`. Only when that finds a match does the route AND in `build_pi_required_filter`, the PI veto described below.
+6. With two or more keywords, the whole cleaned query (before the narrow trim) is returned as `phrase`, for the title-phrase bonus.
+7. The word `gold` anywhere in the query adds `tags=["GOLD"]`, which the builder applies as an AND filter on curation tags (see [The tag filter](#the-tag-filter)).
 
 The heuristic is crude and it is honest about being crude; `_pick_keywords` at least prefers long, non-modifier tokens over "high"/"low" when it trims.
 
@@ -89,15 +90,20 @@ The request body may carry `filters: {pis, data_types, year_min, year_max}` (sha
 
 The browse box sends **two** `POST /api/search` requests with the same body, started together (`app_state.js :: doSearch`):
 
-| Pass | `deep_search` | Measured on barnacle | What the grid does |
+| Pass | `deep_search` | Measured on barnacle, 2026-12-12 ([method](#known-performance-problem)) | What the grid does |
 |---|---|---|---|
-| Fast | `false` | 0.08–0.18 s | Renders as soon as it answers. |
-| Deep | `true` | 2–15 s (soil 15.1 s, infant gut 5.9 s, mouse 2.9 s) | Appends only studies the grid doesn't already show, in the deep response's order, under an "Also found in sample metadata" divider. Nothing on screen moves. |
+| Fast | `false` | p50 1.1 s (0.22–15.3 s) | Renders as soon as it answers. |
+| Deep | `true` | p50 21.5 s (16.4–31.0 s) | Appends only studies the grid doesn't already show, in the deep response's order, under an "Also found in sample metadata" divider. Nothing on screen moves. |
 
 - **While the deep pass runs**, the count line reads "N results · searching sample metadata…"; afterwards "N results (M found in sample metadata)".
 - **A newer search wins.** Every step checks `searchSeqRef`, so an old deep reply arriving late is dropped.
 - **The top 5 fast results are preloaded** (`utils.js :: prefetchStudyDetails`): one `GET /studies/<id>/detail` at a time, most relevant first, stopping when a newer search starts. They go through `fetchStudyDetail`'s in-memory cache and in-flight de-duplication, so opening one of those cards reuses the preload. Each preload also fills the backend's 6 h `study_detail_cache`.
-- **The backend is unchanged.** The deep pass still costs what it did; it is just off the path to first paint. The agent's `search_studies` tool keeps its single deep call.
+- **The fast pass is not text-only.** `deep_search=false` skips only the 500-study candidate fan-out (`routes/study_routes.py :: search`). Whenever the query has keywords, both passes call `finalize_search_results → score_studies_sample_layer`:
+  - It opens its own pool of up to 16 connections.
+  - It probes the sample metadata of every text result (up to 120).
+  - It has its own `max(30, 0.4 × N)` s budget.
+
+  That re-rank is most of the fast pass's time (TKT-024; see [Known performance problem](#known-performance-problem)). The agent's `search_studies` tool keeps its single deep call.
 
 ---
 
@@ -151,11 +157,13 @@ The agent path passes `match_keywords`, which both scores and **filters** with `
 
 Final ordering: `relevance DESC, num_samples DESC NULLS LAST, s.study_id`. Without keywords (ID-only or filter-only browse) there is no LATERAL and the order is `num_samples DESC NULLS LAST, s.study_id`.
 
-Note the asymmetry survives the rewrite: **scoring** looks at 4 fields, while **matching** covers 6 (`relevance > 0` covers the 4 scored fields exactly, since all weights are positive; `aux_match` adds PI affiliation and lab contact name). A study matched solely on lab-contact name therefore scores zero and sorts last.
+Note the asymmetry survives the rewrite: on the agent path, **scoring** looks at 4 fields, while **matching** covers 6 (`relevance > 0` covers the 4 scored fields exactly, since all weights are positive; `aux_match` adds PI affiliation and lab contact name). A study matched solely on lab-contact name therefore scores zero and sorts last.
+
+Browse matching is narrower. Its WHERE is the planner's own (`services/llm.py :: _keyword_clause_sql`): title, abstract, PI name and PI affiliation, over the un-expanded 2 (narrow) or 6 (broad) keywords. Alias and lab contact never match on browse. The expanded keyword list changes only scoring and the sample-metadata probes.
 
 ### PI veto (resolve before filter)
 
-When the user names a specific PI (`entities` with `type: "pi"` on the agent path, or `by <Name>` / `PI <Name>` on browse), `resolve_pi` looks up `qiita.study_person` by deterministic SQL ILIKE — **never an LLM call**.
+When the user names a specific PI (`entities` with `type: "pi"` on the agent path, or `by <Name>` / `PI <Name>` / `<Name>'s studies` on browse), `resolve_pi` looks up `qiita.study_person` by deterministic SQL ILIKE — **never an LLM call**.
 
 **Veto applies only when resolution succeeds.** If extraction names a PI but nothing matches in `study_person`, results stay unfiltered (no empty-result trap from a bad regex).
 
@@ -174,12 +182,24 @@ EXISTS (SELECT 1 FROM qiita.study_prep_template spt
         JOIN qiita.prep_template pt ON spt.prep_template_id = pt.prep_template_id
         JOIN qiita.data_type dt     ON pt.data_type_id      = dt.data_type_id
         WHERE spt.study_id = s.study_id
-          AND dt.data_type IN (...))
+          AND dt.data_type IN (...)
+          AND _public_prep_exists('spt'))
 ```
+
+`_public_prep_exists('spt')` in that sketch stands for a fragment that a Python helper in `helpers/qiita_fetch.py` renders. That fragment is an `EXISTS` requiring the prep to have a public artifact, so a sandboxed prep's data type doesn't count (TKT-105). The `data_types` and `num_preps` SELECT subqueries count only public preps for the same reason.
 
 `study → study_prep_template → prep_template → data_type` is the canonical chain, reused in the `data_types` SELECT subquery, in study-detail fetching, and in the artifact graph. It is worth memorising.
 
 This filter is **AND**-ed onto the topic WHERE — it narrows, never broadens. `investigation_type` can narrow further but is applied only when the caller is explicit, because it is sparsely populated (roughly 521 studies tagged `WGS`, 18 tagged `shotgun_metagenomics`) and defaulting to it silently drops most of the corpus.
+
+### The tag filter
+
+`build_tag_filter` has the same structure for curation tags. It emits an `EXISTS` over `qiita.per_study_tags` and is AND-ed on in the `tag_params` slot. Tags come from three places:
+- the agent's `search_studies` `tags` argument;
+- an explicit `tags` list in a `/api/search` body;
+- the browse planner, which adds `GOLD` whenever the query contains the word "gold".
+
+`GOLD` is the only tag value the code relies on.
 
 ### Parameter binding order is load-bearing
 
@@ -205,7 +225,7 @@ one; `tests/test_search_studies_with_sql.py ::
 test_params_bind_in_rendered_sql_order` pins the WHERE-side order and
 `test_match_keywords_bind_first_in_full_order` pins the keyword slot.
 
-`LIMIT` is f-string interpolated rather than bound. That is safe **because** it is `int()`-cast and clamped first (1–150), so no caller-controlled string reaches the SQL. It stops being safe the moment someone adds a code path that skips the clamp — binding it as a parameter would remove the hazard entirely, at no cost. (`OFFSET` was removed 2026-08-31 — dead: no caller ever passed it.)
+`LIMIT` is f-string interpolated rather than bound. That is safe **because** it is `int()`-cast and clamped first (1–150), so no caller-controlled string reaches the SQL through it. It stops being safe the moment someone adds a code path that skips the clamp — binding it as a parameter would remove the hazard entirely, at no cost. (`OFFSET` was removed 2026-08-31 — dead: no caller ever passed it.)
 
 ### Keyword expansion
 
@@ -231,13 +251,13 @@ There is no global sample table. Answering "which studies have samples from mice
 
 ```mermaid
 flowchart LR
-    A["candidate study IDs<br/>40 default · 500 deep<br/><i>data-type filtered, or<br/>top-N by sample count</i>"]
+    A["candidate study IDs<br/>40 harness · 500 deep · 200 search_by_sample<br/><i>largest N by sample count,<br/>after any filters</i>"]
     B["per-call ThreadedConnectionPool<br/>statement_timeout = 15000 ms"]
     C["ThreadPoolExecutor<br/>≤ 16 workers"]
     D["N × SELECT EXISTS(...)<br/>on qiita.sample_{id}"]
     E{"as_completed<br/>max(30, N×0.4) s"}
     F["complete result"]
-    G["<b>partial result</b><br/>cancel stragglers,<br/>return what matched"]
+    G["<b>partial result</b><br/>cancel queued probes,<br/>return what matched"]
 
     A --> B --> C --> D --> E
     E -->|all returned| F
@@ -253,36 +273,43 @@ flowchart LR
 For each candidate study, one existence query — no rows are returned, only a boolean:
 
 ```sql
-SELECT EXISTS(
-  SELECT 1 FROM qiita.study_sample ss
-  JOIN qiita.sample_{sid} sm ON ss.sample_id = sm.sample_id
-  WHERE ss.study_id = %s
-    AND ss.sample_id <> 'qiita_sample_column_names'
-    AND ( sm.sample_values->>'host_scientific_name' ILIKE %s OR ... ))
+SELECT EXISTS (
+  SELECT 1 FROM unnest(%s::text[]) AS kw
+  WHERE EXISTS (
+    SELECT 1 FROM qiita.study_sample ss
+    JOIN qiita.sample_{sid} sm ON ss.sample_id = sm.sample_id
+    WHERE ss.study_id = %s
+      AND ss.sample_id <> 'qiita_sample_column_names'
+      AND sm.sample_values::text ILIKE ('%%' || kw || '%%')))
 ```
 
-The OR matrix is **7 host fields × up to 10 keywords** (`_MAX_KEYWORDS_PER_PROBE`): `scientific_name`, `common_name`, `host_scientific_name`, `host_common_name`, `env_feature`, `taxon_id`, `host_taxid`. These are the fields that actually carry organism identity across studies with inconsistent schemas.
+There is no fixed field list (`helpers/sample_search.py :: _probe_study_raw`). The probe matches each keyword against the whole `sample_values` JSON as text, so it can hit in any field. The keyword array is the first 10 expanded terms (`_MAX_KEYWORDS_PER_PROBE`), bound as one parameter. The re-rank (`_score_sample_metadata_raw`) runs the same match as `COUNT(DISTINCT kw)`.
 
 Two details:
 
-- **The table name is f-string interpolated**, because a table name cannot be a bound parameter. It is `int()`-cast immediately before interpolation, so it cannot carry injection. Values are always parameterized.
+- **The table name is f-string interpolated**, because a table name cannot be a bound parameter. The study id is `int()`-cast immediately before interpolation. Search values reach PostgreSQL as bound parameters.
 - `'qiita_sample_column_names'` **is a sentinel row** Qiita stores in every per-study table, holding column names rather than sample data. Every probe and every full-metadata query excludes it. Forgetting to is a recurring source of phantom matches.
 
-`search_studies_by_field_filters` uses the same machinery for structured `field=value` filters, mixing `sample_values->>'{field}' ILIKE %s` for named fields with `sample_values::text ILIKE %s` for free-text.
+`search_studies_by_field_filters`, behind the agent's `search_by_sample` tool, uses the same machinery with 200 candidates. Its field filters match a value in a named sample-metadata column, case-insensitively and as a substring. Its free-text keywords match the whole `sample_values` text, as above.
 
 ### Three layers of bounding
 
 Unbounded, this design would scan every study in Qiita. Three limits prevent that:
 
-1. **Candidate cap.** 40 studies by default, 500 in deep-search mode. Candidates are the data-type-filtered set when a filter is active, otherwise the largest studies by sample count — a recall bias that is stated plainly here because it is invisible in the UI: **a small study that matches perfectly may never be probed.**
+1. **Candidate cap.** The caps are:
+   - 500 with deep search, which the browse deep pass uses and global chat always sends;
+   - 200 for `search_by_sample`;
+   - 40 when `deep_search` is off. In practice that is only the `agent_harness.py` default, because the web global chat always turns deep search on.
+
+   Candidates are always the largest public studies by sample count (`_get_candidate_ids`: `ORDER BY n DESC`). Data-type, PI and year filters narrow the pool first, and on the agent path the studies the text search already found are excluded. This is a recall bias, stated plainly here because it is invisible in the UI: **a small study that matches perfectly may never be probed.**
 2. **Per-statement timeout.** 15000 ms (default), set in the connection string, so a pathological study cannot hold a connection.
-3. **Overall budget.** `as_completed(timeout=max(30, N × 0.4))`. On expiry, stragglers are cancelled and **whatever matched is returned**.
+3. **Overall budget.** `as_completed(timeout=max(30, N × 0.4))`, which is 200 s at N = 500. On expiry, **whatever matched is returned**. Only probes still queued are cancelled. Probes already running are not interrupted: each runs on until it finishes or hits its 15 s statement timeout.
 
 That last point is the important one. **A timeout degrades recall; it never fails the request.** The user gets fewer studies, not an error. This is the right trade for exploratory search and the wrong one for anything requiring completeness — and nothing in the response currently indicates that truncation occurred, which is worth fixing.
 
 ### Merging with text results
 
-`backend/helpers/agent_tools.py :: _tool_search_studies` runs both searches on every call. Text search over-fetches at `limit × 2`; sample search probes `sample_values::text` with the first `_MAX_KEYWORDS_PER_PROBE` (10) expanded keywords per study (the whole list used to be bound, which let a synonym-expanded query blow through the per-study probe timeout and silently drop recall). Results merge, receive unified relevance scoring (text + sample layer), PI veto when resolved, then trim to `limit`. Each study is tagged `via: "text"` or `via: "sample_metadata"`.
+`backend/helpers/agent_tools.py :: _tool_search_studies` runs both searches on every call. Text search over-fetches at `max(40, limit × 2)`. `limit` is clamped to 1–10, so that is always 40. Sample search probes `sample_values::text` with the first `_MAX_KEYWORDS_PER_PROBE` (10) expanded keywords per study (the whole list used to be bound, which let a synonym-expanded query blow through the per-study probe timeout and silently drop recall). Results merge, receive unified relevance scoring (text + sample layer), PI veto when resolved, then trim to `limit` for the model. The full ranked list goes to the UI's results panel as `all_result_studies` and `total_matches`. Each study is tagged `via: "text"` or `via: "sample_metadata"`.
 
 ---
 
@@ -290,17 +317,28 @@ That last point is the important one. **A timeout degrades recall; it never fail
 
 ## Known performance problem
 
-> **TKT-024 —** `/api/search` **latency ranges from 86 ms to 13.5 s** across the benchmark suite in `backend/tests/benchmarks/`. These are measured numbers, not estimates.
+> **TKT-024 —** `/api/search` **latency ranged from 86 ms to 13.5 s** across the benchmark suite in `backend/tests/benchmarks/` (2026-07-04). These are measured numbers, not estimates.
 >
-> Since 2026-10 the browse grid no longer waits on the slow part: the text-only pass renders first and deep matches are appended later (see [Progressive results](#progressive-results-and-preloading-added-2026-10)). The server-side cost below is unchanged.
+> **Re-measured 2026-12-12.** Method: the same 15 queries from `search_latency.py`, sent to the `/api/search` handler in-process on barnacle, against the Qiita database the deployment reads.
+>
+> | Pass | p50 | Range |
+> |---|---|---|
+> | Fast | 1.1 s | 0.22–15.3 s |
+> | Deep | 21.5 s | 16.4–31.0 s |
+>
+> - **The text SQL** took 73–227 ms. That is the cost the causes below describe.
+> - **The sample-metadata re-rank** (`finalize_search_results → score_studies_sample_layer`) was 93–99% of fast-pass time.
+> - **Study 10317** (41,600 samples) hits the 15 s probe timeout every time, so its sample metadata is never searched.
+>
+> Since 2026-10 the browse grid no longer waits on the deep pass: the fast pass renders first and deep matches are appended later (see [Progressive results](#progressive-results-and-preloading-added-2026-10)). The fast pass still runs the sample re-rank, so it is not text-only, and it is not always fast (TKT-024).
 
-Three compounding causes (one now partly resolved):
+Three compounding causes of the text-SQL cost (one now partly resolved):
 
 1. **Leading-wildcard** `ILIKE` **with no supporting index.** Every clause is `ILIKE '%term%'`, which no B-tree can serve. Each is a sequential scan over `qiita.study`.
 2. **Term count multiplies the work.** At the 80-term cap that is 480 comparisons per row (6 fields × 80 terms) — down from 800 before the single-LATERAL rewrite, which folded the separate WHERE filter (6×80) and relevance expression (4×80) into one 6-field pass.
 3. ~~`SELECT DISTINCT` with `ORDER BY relevance` defeats LIMIT pushdown.~~ **Partly resolved 2026-08-30:** the artifact fan-out + `DISTINCT` is gone (visibility is a correlated `EXISTS`), so the SELECT subqueries and relevance are no longer re-evaluated per artifact. What remains: `ORDER BY relevance` still forces relevance and `num_samples` evaluation for the full matching set before `LIMIT` can discard anything, plus the other correlated subqueries per matching row.
 
-The indicated fix is `pg_trgm` GIN trigram indexes on `study_title` and `study_abstract`, which are what make leading-wildcard matching indexable. That is the highest-leverage change available. Restructuring the query to select IDs first and hydrate afterward would shave the remaining per-matching-row subqueries — deliberately deferred (only `data_types`/`num_preps`/`is_gold` are deferrable, the un-indexable scan dominates, and it would re-expand the param-order surface right after TKT-055); it stays under TKT-024.
+The indicated fix is `pg_trgm` GIN trigram indexes on `study_title` and `study_abstract`, which are what make leading-wildcard matching indexable. That is the highest-leverage change available for the text SQL; for end-to-end latency, the sample re-rank above costs far more. Restructuring the query to select IDs first and hydrate afterward would shave the remaining per-matching-row subqueries — deliberately deferred (only `data_types`/`num_preps`/`is_gold` are deferrable, the un-indexable scan dominates, and it would re-expand the param-order surface right after TKT-055); it stays under TKT-024.
 
 > **On the cited precedent.** TKT-024 points at `patches/93.sql` as in-repo precedent for the trigram approach. **That file does not exist in this repository** and never has — `git log --all -- patches/93.sql` returns nothing, and there is no `patches/` directory. The reference is to classic Qiita's own migration history, not to anything here. The technique is sound; the citation is not actionable from this repo, and applying it means writing a new migration against a database QiitaExplore only reads.
 >

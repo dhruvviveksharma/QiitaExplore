@@ -21,7 +21,7 @@ The login page offers two ways to sign in, as equal cards side by side (stacked 
 
 **Both reach the same account for the same email.** A QiitaExplore account is an opaque `user_id`, which owns all its data (projects, chats, workspaces, aggregations, jobs), plus the normalized email that both logins resolve through. Sign in with classic Qiita as `someone@ucsd.edu`, or with a qiita-miint token whose account reports `someone@ucsd.edu`, and you reach the same `user_id`. Accounts are matched by email only. Different emails are different accounts, and nothing links them — not even the same qiita-miint principal after an email change. The whole address must match, so `d4sharma@ucsd.edu` and `d4sharma@eng.ucsd.edu` are two accounts. The login page says it in one line: "Same email, same account: either way, your workspaces, chats and aggregations are there." See [One account per email](#one-account-per-email).
 
-**Either method can be switched off.** `QIITA_EXPLORE_LOGIN_METHODS` (default `classic,miint`) lists the enabled methods. An empty or unknown value raises at import, so the backend won't start without a usable login. A disabled method's routes answer **404** before any other check, `GET /api/auth/me` reports the enabled methods as `login_methods`, and the login page shows only their cards. A session made by a disabled method is revoked on its next request (`qiita-classic` → classic; `qiita-miint` and production's older `paste` → miint), so switching the method back on doesn't bring it back — a method is most likely switched off because something went wrong with it.
+**Either method can be switched off.** `QIITA_EXPLORE_LOGIN_METHODS` (default `classic,miint`) lists the enabled methods. An empty or unknown value raises at import, so the backend won't start without a usable login. A disabled method's routes answer **404** before any other check, `GET /api/auth/me` reports the enabled methods as `login_methods`, and the login page shows only their cards. A session made by a disabled method is revoked on its next request (`qiita-classic` → classic; `qiita-miint` and production's older `paste` → miint), so switching the method back on doesn't bring it back — a method is most likely switched off because something went wrong with it. The revocation is lazy: a session that sends no request while its method is off isn't revoked, and works again once the method is back on, within its 24 hours (`helpers/auth_middleware.py :: _load_session`).
 
 Until 2026-10 the qiita-miint token was the only way in, so every production account and session so far comes from it ([The migration](#the-migration)).
 
@@ -58,7 +58,7 @@ A sign-in passes through Cloudflare, where TLS ends, and Caddy on kl-remote, whi
 
 **Plain secrets are refused.** A body carrying a plain `password` (login) or `token` (connect) gets **400** "This sign-in page is out of date — reload it.", so a sign-in never succeeds that way. That refusal comes only after the request has crossed Cloudflare and kl-remote, though: a page still open from before this change, or a cached copy of the old `index.html`, does send the secret readable. That's why purging `index.html` from Cloudflare's cache is a required deploy step ([`../DEPLOYING.md`](../DEPLOYING.md)). Web Crypto only exists on `https://` and loopback pages, so on a plain `http://` page the current page stops before anything is sent, with "Sign-in needs a secure connection — open this page over https://."
 
-**The key.** `QIITA_EXPLORE_LOGIN_KEY` (default `<tmp>/qiita_explore-<uid>/login_key.pem`): created on first use, mode 0600, and made by `start_barnacle.sh` before the workers start. Every use checks it on the opened file itself: a regular file, not a symlink, this user's, readable by no one else (mode 0600 enforced), in a real (not symlinked) folder this user owns and no one else can write; otherwise sign-in answers 503. An encrypted or non-RSA-3072 key gets the same 503. One RSA decrypt runs per worker at a time (it holds the GIL); a second request waits at most 0.5 s, then gets **503** "The server is busy" without using its challenge up. It's written beside its final path and linked into place, so racing workers never read half a file. Each worker re-reads it whenever the file changes, so all of them follow the same key. To rotate it, delete the file and restart; a page holding the old key gets a 409 and retries once with the new one.
+**The key.** `QIITA_EXPLORE_LOGIN_KEY` (default `<tmp>/qiita_explore-<uid>/login_key.pem`): created on first use, mode 0600, and made by `start_barnacle.sh` before the workers start. Every use checks it on the opened file itself: a regular file, not a symlink, this user's, with no group or other permission bits (created 0600; any `0o077` bit is refused), in a real (not symlinked) folder this user owns and no one else can write; otherwise sign-in answers 503. An encrypted or non-RSA-3072 key gets the same 503. One RSA decrypt runs per worker at a time (it holds the GIL); a second request waits at most 0.5 s, then gets **503** "The server is busy" without using its challenge up. It's written beside its final path and linked into place, so racing workers never read half a file. Each worker re-reads it whenever the file changes, so all of them follow the same key. To rotate it, delete the file and restart; a page holding the old key gets a 409 and retries once with the new one.
 
 ---
 
@@ -73,10 +73,14 @@ sequenceDiagram
     participant PG as Classic Qiita PostgreSQL
 
     U->>FE: email + password
-    FE->>BE: POST /api/auth/login { email, password }<br/>JSON, Origin header
-    BE->>BE: body size · JSON only · exact Origin · format
+    FE->>BE: GET /api/auth/login-key
+    BE-->>FE: { key_id, public_key, challenge, … }
+    FE->>BE: POST /api/auth/login { envelope: {…} }<br/>{ email, password } sealed in the browser · JSON, Origin header
+    BE->>BE: body size · JSON only · exact Origin
+    BE->>L: opening the envelope: mark its challenge used (used_challenges)
+    BE->>BE: decrypt · format
     BE->>L: reserve one attempt (BEGIN IMMEDIATE)
-    BE->>PG: SELECT email, password, user_level_id, level<br/>FROM qiita.qiita_user WHERE email = %s
+    BE->>PG: SELECT email, password, user_level_id, user_level.name<br/>FROM qiita.qiita_user JOIN qiita.user_level USING (user_level_id)<br/>WHERE email = %s
     BE->>BE: bcrypt.checkpw(password[:72 bytes], stored hash)
     BE->>L: success: clear this email's counter, remember the browser
     BE->>BE: resolve_user(email, level) → user_id<br/>create_session(password_fp) → raw_token, csrf_token
@@ -95,16 +99,16 @@ sequenceDiagram
 | 2 | **JSON only.** The request must be `application/json`. A cross-site HTML form can't send that content type, so this stops form-based login CSRF. | **415** `JSON body required` | No |
 | 3 | **Origin.** `Origin` must exactly equal `QIITA_EXPLORE_PUBLIC_ORIGIN` or one entry of `QIITA_EXPLORE_ALLOWED_ORIGINS` (dev). If `Sec-Fetch-Site` is sent, it must be `same-origin` (`same-site` too, but only for a dev origin from `QIITA_EXPLORE_ALLOWED_ORIGINS`: a sibling subdomain of the public site is same-site). | **403** `origin not allowed`. With neither setting configured, login refuses outright: **503** `Login is not configured on this server.` | No |
 | 4 | **Bounded read, then a JSON object.** The body is read with a hard limit of 8 KB + 1 bytes, so a chunked body (no `Content-Length` for step 1 to check) can't run past it either. | Over 8 KB: **413**. Not a JSON object: **415**. | No |
-| 5 | **Sealed secret** ([above](#secrets-sealed-in-the-browser)). No plain `password` field; the envelope opens. | Plain field: **400** `This sign-in page is out of date — reload it.` Challenge expired, or sealed to an older key: **409** `The sign-in form expired — try again.` (`"expired": true`; the page retries once). Malformed, tampered with, or replayed: **400**. Key or single-use record unusable: **503** `Sign-in is unavailable right now — try again shortly.` | No |
+| 5 | **Sealed secret** ([above](#secrets-sealed-in-the-browser)). No plain `password` field; the envelope opens. | Plain field: **400** `This sign-in page is out of date — reload it.` Challenge expired, or sealed to an older key: **409** `The sign-in form expired — try again.` (`"expired": true`; the page retries once). Malformed, tampered with, or replayed: **400**. This worker already busy with an RSA decrypt for 0.5 s: **503** `The server is busy — try again in a moment.` with `Retry-After: 2`, without using the challenge up. Key or single-use record (the limiter file) unusable: **503** `Sign-in is unavailable right now — try again shortly.` | No |
 | 6 | **Format.** Email: [the shared email rule](#the-email-rule) (strip; ASCII only, checked *before* lowercasing so the Kelvin sign can't become `k`; exactly one `@`; no inner whitespace or control characters; at most 254 characters; then lowercase). Password: classic Qiita's rule (8+ characters, ASCII, no space, no backslash) plus QiitaExplore's own 1024-character cap. | **401** with the generic text. Nothing is written. | **No** — no bcrypt work was done |
-| 7 | **Limits** — see [Brute-force limits](#brute-force-limits-built-not-to-lock-people-out). The attempt is reserved *before* any bcrypt work. | **429** with `Retry-After` and `retry_after`, text "Too many attempts — try again in N minutes." Limiter file unusable: **503**. | It *is* the count |
+| 7 | **Limits** — see [Brute-force limits](#brute-force-limits-built-not-to-lock-people-out). The attempt is reserved *before* any bcrypt work. | **429** with `Retry-After` and `retry_after`, text "Too many attempts — try again in N minutes." Limiter file unusable here (for example, its lock held past the 1-s busy timeout): **503** `Qiita's user database is unreachable — try again shortly.`, the same text as step 8 (`auth_routes.py :: api_auth_login`). | It *is* the count |
 | 8 | **Account and password.** Read the account; compare the password. | Unknown email: a dummy bcrypt check of the same cost, then **401**. Wrong password: **401**, same text. Database down or circuit open: **503** `Qiita's user database is unreachable — try again shortly.` This worker already busy with a bcrypt check for 0.5 s: **503** with `Retry-After: 2`. | Yes (reserved at step 7) |
 | 9 | **Unverified.** Level id 5, or level name `unverified`. Only checked *after* the right password, so it reveals nothing to a guesser. | **403** `Verify your email on Qiita first.` (`"unverified": true`). No session. | Yes |
 | 10 | **Success.** | — | Clears this email's counter, and takes its own attempt back off the client's |
 
 The generic 401 text is `Incorrect email or password.` for an unknown email, a wrong password and a malformed attempt alike.
 
-On success, in this order: the limiter clears the **per-email** counter, takes this attempt back off the client's failure count, and remembers this browser for this account (a new known-device cookie, unless the browser already has a valid one); `purge_expired_sessions()` runs; `resolve_user(email, level=…)` finds or creates the account and refreshes its level ([One account per email](#one-account-per-email)); `create_session` mints a fresh token with `password_fp` and, if the browser already held a session, revokes that one in the same transaction. A failed login leaves the current session untouched. The response is `{user_id, email, level, csrf_token}`.
+On success, in this order: the limiter clears the **per-email** counter, takes this attempt back off the client's failure count, and remembers this browser for this account (a new known-device cookie, unless the browser already has a valid one); `resolve_user(email, level=…)` finds or creates the account and refreshes its level ([One account per email](#one-account-per-email)); `_start_session` runs `purge_expired_sessions()`, then `create_session` mints a fresh token with `password_fp` and, if the browser already held a session, revokes that one in the same transaction. A failed login leaves the current session untouched. The response is `{user_id, email, level, csrf_token}`.
 
 **The password is never logged, stored, put in an error, or echoed back.** `test_auth.py :: test_password_never_logged_or_stored` checks the logs and the SQLite, `-wal` and `-journal` files.
 
@@ -146,8 +150,10 @@ sequenceDiagram
     U->>CP: opens the url in a new tab, logs in
     CP-->>U: shows a qk_ access token
     U->>FE: pastes the token
-    FE->>BE: POST /api/auth/connect { token }<br/>JSON, Origin header
-    BE->>BE: body size · JSON only · exact Origin · token shape
+    FE->>BE: GET /api/auth/login-key
+    BE-->>FE: { key_id, public_key, challenge, … }
+    FE->>BE: POST /api/auth/connect { envelope: {…} }<br/>{ token } sealed in the browser · JSON, Origin header
+    BE->>BE: body size · JSON only · exact Origin · open envelope · token shape
     BE->>CP: GET /api/v1/auth/whoami<br/>Authorization: Bearer qk_…
     CP-->>BE: { kind: "human", principal_idx, email, … }
     BE->>BE: normalize_email(email)<br/>resolve_user(email, principal_idx) → user_id<br/>create_session(source "qiita-miint")
@@ -169,18 +175,18 @@ sequenceDiagram
 | # | Check | On failure |
 |---|---|---|
 | 1–5 | **The same front checks as login** (`_read_json_body`, then `_open_sealed`): `Content-Length` over 8 KB, JSON only, exact `Origin` (and `Sec-Fetch-Site`), a bounded read of a JSON object, then the sealed envelope (a plain `token` field is refused). | **413** / **415** / **403** / **503** / **400** / **409**, exactly as for login |
-| 6 | **Token shape.** A string that, stripped, is exactly `qk_` followed by 30–128 characters from `[A-Za-z0-9_-]`. qiita-miint issues `qk_` + `secrets.token_urlsafe(32)`, 43 characters. | **401** `That isn't a qiita-miint access token (qk_…).` `whoami` is never called. |
-| 7 | **`whoami`** (`helpers/qiita_client.py`): `GET {QIITA_CONTROL_PLANE_URL}/api/v1/auth/whoami` with the token as a Bearer, timeout `QIITA_WHOAMI_TIMEOUT_SECONDS` (3 s). One call per worker at a time: a second waits at most 0.5 s. A per-worker circuit breaker opens after 3 transient failures in a row and, for 30 s, answers "transient" without calling. Only a `200` whose `kind` is `human` is accepted. | Definitive (a `401`, or a `200` for an anonymous or service principal): **401** `invalid or unrecognized Qiita token`. Anything else (a timeout, a connection error, a 5xx, any other status, a body that isn't JSON, the breaker open): **503** `qiita-miint is unreachable — try again shortly.` This worker already mid-call for 0.5 s: **503** `The server is busy — try again in a moment.` with `Retry-After: 2`. |
+| 6 | **Token shape.** A string that, stripped, is exactly `qk_` followed by 30–128 characters from `[A-Za-z0-9_-]`. qiita-miint issues `qk_` + `secrets.token_urlsafe(32)`, 43 characters. | **401** `That isn't a Qiita-Miint access token (qk_…).` `whoami` is never called. |
+| 7 | **`whoami`** (`helpers/qiita_client.py`): `GET {QIITA_CONTROL_PLANE_URL}/api/v1/auth/whoami` with the token as a Bearer, timeout `QIITA_WHOAMI_TIMEOUT_SECONDS` (3 s). One call per worker at a time: a second waits at most 0.5 s. A per-worker circuit breaker opens after 3 transient failures in a row and, for 30 s, answers "transient" without calling. Only a `200` whose `kind` is `human` is accepted. | Definitive (a `401`, or a `200` for an anonymous or service principal): **401** `invalid or unrecognized Qiita token`. Anything else (a timeout, a connection error, a 5xx, any other status, a body that isn't JSON, the breaker open): **503** `Qiita-Miint is unreachable — try again shortly.` This worker already mid-call for 0.5 s: **503** `The server is busy — try again in a moment.` with `Retry-After: 2`. |
 | 8 | **Principal.** `principal_idx` must be an integer. | **502** `unexpected identity response from Qiita` |
-| 9 | **Email.** The reported email must pass [the same email rule](#the-email-rule) as classic login, and must not carry leading or trailing whitespace (it is identity data from a server, not typed input, so padding is refused rather than trimmed). The email is the link to an account, so a non-ASCII lookalike must never land on someone else's address. | **401** `This qiita-miint account's email can't be used to sign in here.` |
-| 10 | **Principal still matches.** `resolve_user(email, principal_idx=…)`: if the email's account already has a recorded `principal_idx` and it is a different one, the address has moved between qiita-miint accounts ([below](#one-account-per-email)). | **409** `This email's QiitaExplore account belongs to a different qiita-miint account. Sign in with classic Qiita instead.` Logged with both ids. No session. |
+| 9 | **Email.** The reported email must pass [the same email rule](#the-email-rule) as classic login, and must not carry leading or trailing whitespace (it is identity data from a server, not typed input, so padding is refused rather than trimmed). The email is the link to an account, so a non-ASCII lookalike must never land on someone else's address. | **401** `This Qiita-Miint account's email can't be used to sign in here.` |
+| 10 | **Principal still matches.** `resolve_user(email, principal_idx=…)`: if the email's account already has a recorded `principal_idx` and it is a different one, the address has moved between qiita-miint accounts ([below](#one-account-per-email)). | **409** `This email's QiitaExplore account belongs to a different Qiita-Miint account. Sign in with classic Qiita instead.` Logged with both ids. No session. |
 | 11 | **Success.** `purge_expired_sessions()`; `create_session(source="qiita-miint")` with no `password_fp`, revoking the browser's current session in the same transaction. | — |
 
 The response has the same shape as login's, `{user_id, email, level, csrf_token}`. `level` is `null` for an account that has never signed in with classic Qiita. A failed connect leaves the current session untouched.
 
 **The token is never stored or logged.** It lives in the form's state until submit, is sealed in the browser and POSTed once, used for the one `whoami` call and dropped. `qiita_client` logs only status codes and exception type names. `test_miint_connect.py :: test_token_never_stored` checks the SQLite, `-wal` and `-journal` files. The master-era `auth_sessions.pat_encrypted` column stays `''`.
 
-**No brute-force limits.** A qiita-miint token is random and can't be guessed, so connect has no limiter and no known-device cookie. A well-shaped attempt still costs one outbound `whoami` call. The per-worker slot keeps that to one of each worker's two request threads, the 3-second timeout bounds each call, and the breaker stops a dead control plane from being asked at all. A flood can still make legitimate connects answer 503. The Cloudflare rate-limiting rule should cover `POST /api/auth/connect` as well as login ([`../DEPLOYING.md`](../DEPLOYING.md)); it is the only per-client throttle connect has.
+**No brute-force limits.** A qiita-miint token is random and can't be guessed, so connect has no attempt counting and no known-device cookie (it uses the limiter's file only for the single-use challenge). A well-shaped attempt still costs one outbound `whoami` call. The per-worker slot keeps that to one of each worker's two request threads, the 3-second timeout bounds each call, and the breaker stops a dead control plane from being asked at all. A flood can still make legitimate connects answer 503. The Cloudflare rate-limiting rule should cover `POST /api/auth/connect` as well as login ([`../DEPLOYING.md`](../DEPLOYING.md)); it is the only per-client throttle connect has.
 
 **Where `whoami` goes is pinned down at boot.** Email is the link to every account, so whatever answers `whoami` can open any account, classic ones included. With the qiita-miint login on, `config.py` refuses to import unless `QIITA_CONTROL_PLANE_URL` is set explicitly (there is no loopback default another user on a shared host could bind) and starts with `https://`. A plain-`http://` URL needs `QIITA_CONTROL_PLANE_ALLOW_HTTP=true`, which belongs only on a channel no other local user can take over ([appendix D](appendix-d-configuration.md#env-QIITA_CONTROL_PLANE_URL)).
 
@@ -238,7 +244,7 @@ The older boot hook `_reconcile_legacy_users_table`, which moves aside a *pre-au
 
 ## Brute-force limits, built not to lock people out
 
-These apply to the **classic** login only. qiita-miint tokens can't be guessed, so connect has none; see [The qiita-miint login](#the-qiita-miint-login).
+These apply to the **classic** login only. qiita-miint tokens can't be guessed, so connect has none; see [The qiita-miint login](#the-qiita-miint-login). The limiter's *file* is used by both logins, though: it also holds the single-use challenge records, which are written while the sealed envelope is opened (`login_crypto.py :: open_envelope` → `login_limiter.py :: consume_challenge`). A broken limiter file therefore fails sign-in at that step first, for both methods, with **503** "Sign-in is unavailable right now — try again shortly."
 
 Classic Qiita has no rate limit, and its login page says whether an account exists ("Unknown user" vs "Incorrect password"). Anyone can guess against qiita.ucsd.edu directly. QiitaExplore's limits therefore don't really protect the password. They protect QiitaExplore's availability (bcrypt CPU, Postgres connections), and they are designed so that they can't be turned into a way to lock a real user out.
 
@@ -248,14 +254,14 @@ Classic Qiita has no rate limit, and its login page says whether an account exis
 |---|---|---|
 | **Per email** | The first 5 attempts in 15 minutes are free. Each attempt after that must wait 2^(n−5) seconds (2, 4, 8, …), at most 5 minutes. Cleared by a successful login. | A progressive delay, not a lock: an attacker who knows someone's email can slow the account down, never shut it. |
 | **Per client** | 30 **failed** attempts in 15 minutes block that client for 15 minutes. A success takes its own attempt back off the count (and lifts a block that attempt set). **Only when `QIITA_EXPLORE_CLIENT_IP_HEADER` is set.** | Behind the SSH tunnel every request arrives from 127.0.0.1, so a per-IP limit without a trusted header would be a global lockout. Counting failures only keeps a busy shared network (campus NAT) from blocking itself by logging in. |
-| **Known device** | A browser that has logged into an account gets a random device cookie (`__Host-qe_dev`, 30 days, refreshed on each login). From that browser, that account skips **both** limits above. A device gets 10 attempts in a row without a success; after that the normal limits apply to it too, and its next success replaces the cookie. Only the token's SHA-256 is stored, next to the email's hash. | The real user's usual browser gets in even while someone hammers their email or shares their IP (OWASP's device-cookie pattern), and a stolen device cookie buys at most 10 guesses before the normal limits apply. |
+| **Known device** | A browser that has logged into an account gets a random device cookie (`__Host-qe_dev`, 30 days). From that browser, that account skips **both** limits above. A later login with a still-valid cookie extends only the server-side row; no new cookie is sent (`login_limiter.py :: succeeded` returns `None`), so the browser's cookie still lapses 30 days after it was issued, and the next login then sets a new one. A browser holds one device cookie: logging into another account replaces it, and the first account loses its exemption on that browser. A device gets 10 attempts in a row without a success; after that the normal limits apply to it too, and its next success replaces the cookie. Only the token's SHA-256 is stored, next to the email's hash. | The real user's usual browser gets in even while someone hammers their email or shares their IP (OWASP's device-cookie pattern), and a stolen device cookie buys at most 10 guesses before the normal limits apply. |
 | **Concurrency** | The per-worker bcrypt semaphore: 503 with `Retry-After`, never a lock. | — |
 | **Edge** | A Cloudflare rate-limiting rule on `POST /api/auth/login` and `POST /api/auth/connect` (deploy step, [`../DEPLOYING.md`](../DEPLOYING.md)). | Cloudflare sees the real client IP, which the backend can't by itself. For connect it is the only throttle. |
 
 How it is stored and counted:
 
-- **Every reserved attempt counts** — unknown email, wrong password, unverified — and is counted *before* bcrypt, inside one `BEGIN IMMEDIATE` read-modify-write, so parallel requests can't slip past the count. An attempt made with a valid device cookie counts only against that device. Malformed attempts (step 5) never reach the limiter.
-- **Its own SQLite file**, `QIITA_EXPLORE_LIMITER_DB` (default: a per-user folder under the system temp directory, `qiita_explore-<uid>/login_limiter.db`): on local disk, not the shared `projects.db` on `/ddn_scratch`, so login writes never contend with chat writes. Busy timeout 1 s. Barnacle is multi-user, so the file and its folder must be owned by the backend's user and not group- or world-writable (the folder is created `0700`, the file set to `0600`): a planted or shared file could hand out device rows — unlimited guesses — or wipe the counters. If the file can't be used, login answers **503** — it fails closed. Two tables, `attempts` and `devices`; see [`appendix-b-sqlite-schema.md`](appendix-b-sqlite-schema.md#the-login-limiter-file).
+- **Every reserved attempt counts** — unknown email, wrong password, unverified — and is counted *before* bcrypt, inside one `BEGIN IMMEDIATE` read-modify-write, so parallel requests can't slip past the count. An attempt made with a valid device cookie counts only against that device. Malformed attempts (step 6) never reach the limiter's counters.
+- **Its own SQLite file**, `QIITA_EXPLORE_LIMITER_DB` (default: a per-user folder under the system temp directory, `qiita_explore-<uid>/login_limiter.db`): on local disk, not the shared `projects.db` on `/ddn_scratch`, so login writes never contend with chat writes. Busy timeout 1 s. Barnacle is multi-user, so the file and its folder must be owned by the backend's user and not group- or world-writable (the folder is created `0700`, the file set to `0600`): a planted or shared file could hand out device rows — unlimited guesses — or wipe the counters. If the file can't be used, sign-in answers **503** — it fails closed, for both logins, at the envelope step (above). Three tables, `attempts`, `devices` and `used_challenges` (`login_limiter.py :: _SCHEMA`); see [`appendix-b-sqlite-schema.md`](appendix-b-sqlite-schema.md#the-login-limiter-file).
 - **No raw emails or IPs on disk.** Keys are `e:` + SHA-256 of the normalized email, or `c:` + SHA-256 of the client IP.
 - **Pruned on write**, on about one reservation in fifty: attempt rows older than 24 hours that aren't blocking anything, and expired devices.
 - **The client IP** comes only from the configured header: its **last** comma-separated entry (the one the trusted proxy wrote; earlier entries are whatever the client sent), parsed as an IP address. Set it only once the proxy chain guarantees it can't be forged ([`../DEPLOYING.md`](../DEPLOYING.md)).
@@ -273,13 +279,13 @@ Both logins create sessions the same way (`auth_routes.py :: _start_session`). `
 | Cookie | Name (Secure on / plain-HTTP dev) | Attributes | Lifetime |
 |---|---|---|---|
 | Session | `__Host-qe_sid` / `qe_sid` | `HttpOnly`, `SameSite=Lax`, `Secure` per `QIITA_EXPLORE_COOKIE_SECURE`, `path=/`, no `Domain` | `AUTH_SESSION_ABSOLUTE_TTL_SECONDS` (24 h) |
-| Known device (classic login only) | `__Host-qe_dev` / `qe_dev` | same | 30 days, refreshed on each classic login from that browser |
+| Known device (classic login only) | `__Host-qe_dev` / `qe_dev` | same | 30 days from when it was set; not re-sent while the browser's cookie is still valid (only the server-side row is extended) |
 
 `QIITA_EXPLORE_COOKIE_SECURE` defaults to on. With it on, the names carry the `__Host-` prefix, which the browser only accepts on a `Secure`, host-only cookie with `path=/` — so a sibling subdomain of the deployment's domain can't plant or overwrite the session cookie. Plain-HTTP loopback dev turns Secure off and gets the bare names.
 
 ### Following Qiita: the re-check
 
-Any session ends at its 24-hour ceiling, at logout, or when the user signs in again (either way), and when its login method is switched off. When a **classic** session's re-check finds the account changed on classic Qiita, every session of that account ends, qiita-miint ones included.
+Any session ends at its 24-hour ceiling, at logout, or when the user signs in again (either way) from the same browser, which replaces only that browser's session (`auth_routes.py :: _start_session`), and on its first request after its login method is switched off. When a **classic** session's re-check finds the account changed on classic Qiita, every session of that account ends, qiita-miint ones included.
 
 ```mermaid
 stateDiagram-v2
@@ -287,7 +293,7 @@ stateDiagram-v2
 
     Active --> AbsoluteExpired: absolute_expires_at elapsed
     Active --> Revoked: POST /auth/logout
-    Active --> Replaced: a login or connect succeeds again
+    Active --> Replaced: a login or connect succeeds again<br/>in the same browser
     Active --> Revoked: a classic session's re-check finds the password<br/>changed, the account gone or unverified<br/>(all the account's sessions)
     Active --> Unavailable: classic only — Qiita unreachable<br/>for over 1 h since the last good check
     Unavailable --> Active: Qiita answers again
@@ -307,9 +313,9 @@ On any request on a classic session (`source = 'qiita-classic'`) whose `last_ver
 
 A valid answer sets `last_verified_at` to now. A password changed on Qiita therefore logs QiitaExplore out on the first request of a classic session after the 5-minute mark, and takes the account's qiita-miint sessions with it.
 
-**A qiita-miint session is never re-checked itself** (`source` `qiita-miint`, or `paste` for production's sessions from before 2026-10). QiitaExplore keeps no token to ask qiita-miint with, so the session lasts until its 24-hour ceiling, logout, the next sign-in, or a failed re-check of one of the account's classic sessions. An account with no classic session has nothing that re-checks it.
+**A qiita-miint session is never re-checked itself** (`source` `qiita-miint`, or `paste` for production's sessions from before 2026-10). QiitaExplore keeps no token to ask qiita-miint with, so the session lasts until its 24-hour ceiling, logout, the next sign-in from that browser, or a failed re-check of one of the account's classic sessions. An account with no classic session has nothing that re-checks it.
 
-**When Qiita's database can't be read**, a classic session is **not** revoked. It keeps being served for up to **1 hour** after its last good check (each request in that window tries again; the circuit breaker keeps that to one probe per 30 s per worker once it opens). After the hour, every request on that session — public endpoints included, so `/auth/connect` too — gets **503** with `Retry-After: 30`, until Qiita answers again. The one exception is `POST /api/auth/logout` (with its CSRF header): logging out only revokes a local session, so it always works, and after it the user can sign in with qiita-miint. That fails closed without logging everyone out on a short blip.
+**When Qiita's database can't be read**, a classic session is **not** revoked. It keeps being served for up to **1 hour** after its last good check (each request in that window tries again; once the circuit breaker opens it fails fast for 30 s, then resets its count and needs 3 new failures to reopen, so between open periods each worker makes about 3 failing probes (its two threads can probe at once), each bounded by the 5-s timeouts — logins share the same breaker; `qiita_accounts.py :: _trip`). After the hour, every request on that session — public endpoints included, so `/auth/connect` too — gets **503** with `Retry-After: 30`, until Qiita answers again. The one exception is `POST /api/auth/logout` (with its CSRF header): logging out only revokes a local session, so it always works, and after it the user can sign in with qiita-miint. That fails closed without logging everyone out on a short blip.
 
 | Bound | Default | Where | Extended by activity? |
 |---|---|---|---|
@@ -344,9 +350,9 @@ if request.method in _STATE_CHANGING_METHODS:              # POST/PUT/PATCH/DELE
 
 (`logout` is shorthand for "this is `api_auth_logout` on a session past the outage grace" — see above.)
 
-**The allowlist matches exact Flask endpoint names, never path prefixes.** It contains exactly four entries: `api_auth_login`, `api_auth_connect`, `api_auth_login_url` and `api_auth_me`. A prefix like `/api/auth/` would silently make every future route under that path public. With exact names, **a newly added route is denied by default**, and making it public requires a deliberate edit to this set. `POST /api/auth/logout` is not public: it needs a session and the CSRF header. A switched-off login method's routes stay in the allowlist and answer 404 from the handler.
+**The allowlist matches exact Flask endpoint names, never path prefixes.** It contains exactly five entries: `api_auth_login`, `api_auth_connect`, `api_auth_login_url`, `api_auth_login_key` and `api_auth_me` (`helpers/auth_middleware.py :: PUBLIC_ENDPOINTS`). A prefix like `/api/auth/` would silently make every future route under that path public. With exact names, **a newly added route is denied by default**, and making it public requires a deliberate edit to this set. `POST /api/auth/logout` is not public: it needs a session and the CSRF header. A switched-off login method's routes stay in the allowlist and answer 404 from the handler.
 
-Of 76 routes, 4 are public.
+Of 76 routes, 5 are public.
 
 CSRF uses `hmac.compare_digest`, so the comparison is constant-time. The token travels in the login, connect (or `/auth/me`) response *body*, not a cookie, into a JavaScript module variable, and is attached as `X-CSRF-Token` by the shared fetch wrapper on state-changing methods only. A cross-site page can make the browser send the `SameSite=Lax` cookie on a top-level POST but cannot read the response body that carries the token.
 
@@ -358,7 +364,7 @@ CSRF uses `hmac.compare_digest`, so the comparison is constant-time. The token t
 |---|---|
 | `users` (`projects.db`) | `user_id`; `email` (normalized, `UNIQUE`; `NULL` only for a row the migration couldn't give one); `user_level` (from classic Qiita); `principal_idx` (from qiita-miint, unique when set); timestamps. See [`appendix-b-sqlite-schema.md`](appendix-b-sqlite-schema.md#table-users). |
 | `auth_sessions` (`projects.db`) | SHA-256 of the session token, the CSRF token, `source` (`qiita-classic`, `qiita-miint`, or `paste` for production's pre-2026-10 sessions), `password_fp` (classic only), timestamps, `revoked_at`. |
-| Limiter file | Attempt counters keyed by SHA-256 of an email or client IP; device rows holding SHA-256 of the device token and of the email. |
+| Limiter file | Attempt counters keyed by SHA-256 of an email or client IP; device rows holding SHA-256 of the device token and of the email; used sign-in challenges (`used_challenges`: SHA-256 of each challenge, and its expiry). |
 
 **Never stored:** the password; the qiita-miint token; the bcrypt hash (only its SHA-256, which hides the salt and so is useless for cracking); the raw session or device token; a raw email or IP in the limiter.
 
@@ -371,7 +377,7 @@ Compared with master (the qiita-miint-only login):
 - **Routes:** `GET /api/auth/legacy-default`, `POST /api/auth/claim-default` (now 404), and `POST /api/settings` (TKT-042, below). `POST /api/auth/connect` and `GET /api/auth/login-url` are still there, now beside classic login.
 - **Code:** `store/legacy_claim.py`, and the `system_role`, `scopes`, `profile_complete` and `claim_eligible` fields of the identity payload (now `email` and `level`). `store/auth_store.py :: upsert_user` became `resolve_user`.
 - **Configuration:** `QIITA_DEFAULT_DATA_CLAIMANT_PRINCIPAL_IDX` and `QIITA_EXPLORE_DEBUG_ERRORS`; see [`appendix-d-configuration.md`](appendix-d-configuration.md). The control-plane variables (`QIITA_CONTROL_PLANE_URL`, `QIITA_PUBLIC_LOGIN_URL`, `QIITA_LOGINROCKET_URL`, `QIITA_WHOAMI_TIMEOUT_SECONDS`) are still read.
-- **Requirements:** the direct `cryptography` pin; `bcrypt` added. `httpx` stays a direct requirement, for `whoami`.
+- **Requirements:** `bcrypt` added. `httpx` stays a direct requirement, for `whoami`. `cryptography` (`>=41,<47`, in both requirements files) is a direct requirement too, for sealed sign-in (`helpers/login_crypto.py`); it is not removed.
 - **Frontend:** `ConnectQiita` (replaced by the `MiintLogin` card), `LegacyClaimBanner`, and the Anthropic-key prompt in the model picker.
 
 ---
@@ -393,7 +399,7 @@ Two caveats to be aware of:
 
 Any **verified** classic-Qiita account can log in, at every user level — and anyone can create a Qiita account and verify an email. So can any human qiita-miint account. A session proves "this is a verified Qiita user", never "this user may see study X". So every path that reads Qiita data serves **public data only** — with one per-user check on top, for files that may hold human reads (below).
 
-Study-level reads already gate on `is_study_public` (a study is public when it has at least one public artifact). **TKT-043** (fixed 2026-10-12) adds the artifact-level rule, because visibility is per artifact — a public study can still hold private, sandboxed or archived artifacts:
+Study-level reads already gate on `is_study_public` (a study is public when it has at least one public artifact). **TKT-043** (partly resolved 2026-10-12: the access rule below is done; the download path allowlist and the 404 status are still open) adds the artifact-level rule, because visibility is per artifact — a public study can still hold private, sandboxed or archived artifacts:
 
 - `helpers/qiita_fetch.py :: public_artifact_ids(study_id)` reads the study's public artifact ids **live** from Qiita, because the study-detail cache's copy of per-artifact visibility can be hours stale. It is empty when the study isn't public, and on a failed read (fails closed).
 - `helpers/merge_helpers.py :: public_artifacts(study_id)` returns the artifact-graph nodes for exactly those ids (the cached graph supplies the file lists; it is fetched again if missing or stale). `_get_artifacts` filters the flat artifact list to the same ids. Everything that reads BIOM files or sample lists goes through it: `GET /api/artifacts/<id>/samples`, `POST /api/artifacts/sample-counts`, and merge workspaces (validate, workspace samples, per-study samples, job submission).
@@ -450,7 +456,7 @@ This covers **admin-level Qiita accounts too**: every verified level may log in.
 
 **Guessing.** Classic Qiita has no rate limit and reveals whether an account exists, so QiitaExplore's limits don't protect a password from online guessing; they protect QiitaExplore. QiitaExplore itself reveals nothing: unknown and wrong answer identically, with the same bcrypt cost, and "unverified" is only said after the right password.
 
-**Upstream.** Classic Qiita's OAuth2 password grant issues tokens to unverified users, and `/qiita_db/user/<id>/data/` returns password hashes. Both are notes for the Qiita maintainers, not QiitaExplore code (TKT-101).
+**Upstream.** One issue found in classic Qiita while designing this login is a note for the Qiita maintainers, not QiitaExplore code (TKT-101).
 
 ---
 
@@ -488,7 +494,7 @@ Stated plainly, without overclaiming.
 - Online guessing against classic Qiita directly.
 - Anyone either system wrongly vouches for an email reaching that email's account — the weaker of the two verifications guards each account — and a fake or compromised `whoami` reaching any account, classic ones included.
 - A QiitaExplore account with no principal recorded yet (used only with classic Qiita so far, or created when its principal was held by another account): the first qiita-miint principal to present its email gets in and is recorded, whoever that is.
-- XSS. The CSRF token lives in a JS variable, and the page's CSP allows `'unsafe-eval'` and inline script (Babel standalone needs both), so the CSP does not stop injected script. Its `connect-src` keeps `fetch`/XHR on the page's own origin, but injected script could still carry a password or token away by navigating. The real protections are the pinned, SRI-checked scripts and DOMPurify on model output ([`08-frontend.md`](08-frontend.md)); if DOMPurify fails to load, model output is shown escaped rather than as HTML.
+- XSS. The CSRF token lives in a JS variable, and the page's CSP allows `'unsafe-eval'` and inline script (Babel standalone needs both), so the CSP does not stop injected script. Its `connect-src` (`'self' http://127.0.0.1:* http://localhost:*`, the loopback entries for local dev with a tunneled backend; `frontend/index.html`) keeps `fetch`/XHR on the page's own origin and loopback, but injected script could still carry a password or token away by navigating. The real protections are the pinned, SRI-checked scripts and DOMPurify on model output ([`08-frontend.md`](08-frontend.md)); if DOMPurify fails to load, model output is shown escaped rather than as HTML.
 - Framing (clickjacking), until the proxy sends `frame-ancestors 'none'` as a response header — browsers ignore it in the page's meta CSP ([`../DEPLOYING.md`](../DEPLOYING.md)).
 - A classic session continuing for up to 5 minutes after a password change on Qiita, or up to an hour while Qiita's database is unreachable.
 - A qiita-miint session continuing to its 24-hour ceiling after the token is revoked, or the account disabled or its email changed, on qiita-miint.

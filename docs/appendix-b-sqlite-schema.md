@@ -1,6 +1,6 @@
 # Appendix B — Local SQLite Schema
 
-Complete reference for QiitaExplore's local SQLite store: the 20 tables, 12 indexes (counted from `store/db.py`, 2026-09-24), their owning modules, and the migration behavior that runs on every import. The login limiter keeps three more tables in a separate file — see [The login limiter file](#the-login-limiter-file).
+Complete reference for QiitaExplore's local SQLite store: the 22 tables, 15 named indexes and 10 declared foreign keys (counted from `store/db.py`, 2026-12-14), their owning modules, and the migration behavior that runs on every import. The login limiter keeps three more tables in a separate file — see [The login limiter file](#the-login-limiter-file).
 
 ---
 
@@ -16,19 +16,20 @@ os.makedirs(_DEFAULT_DATA_DIR, exist_ok=True)
 DB_PATH = os.getenv("QIITA_EXPERIMENT_DB_PATH", os.path.join(_DEFAULT_DATA_DIR, "projects.db"))
 ```
 
-The data directory is created at import time if absent (`backend/store/db.py`, module level). Two legacy TinyDB paths are also computed here — `backend/data/projects.json` and `/tmp/qiita-experiment/projects.json` — used only by the one-time import path described below.
+The data directory is created at import time if absent (`backend/store/db.py`, module level).
 
 ### Connection PRAGMAs
 
-Every connection is opened fresh by `backend/store/db.py :: _conn` and configured identically:
+Every connection is opened fresh by `backend/store/db.py :: _conn`, with `sqlite3.connect(DB_PATH, timeout=30.0)`, and configured identically:
 
 | PRAGMA | Value | Why |
 |---|---|---|
+| `busy_timeout` | `30000` | Wait up to 30 s for a lock held by another worker instead of failing with "database is locked" (the connect `timeout` sets the same 30 s). |
 | `foreign_keys` | `ON` | SQLite defaults FK enforcement to *off* per connection. Without this, the `ON DELETE CASCADE` clauses in the DDL would be inert. |
-| `journal_mode` | `WAL` | Write-ahead logging lets readers proceed during writes — necessary because Gunicorn runs 4 worker processes against the same file. |
+| `journal_mode` | `WAL`, or `DELETE` when `DB_PATH` starts with `/ddn_scratch/` | Write-ahead logging lets readers proceed during writes, which matters because Gunicorn runs 4 worker processes against the same file. But WAL needs reliable POSIX locking and shared memory, which the `/ddn_scratch` network filesystem doesn't give under multi-worker contention, so a database there uses SQLite's rollback journal instead (`_JOURNAL_MODE`). |
 | `synchronous` | `NORMAL` | Trades a small durability window at OS-crash time for write throughput. Safe under WAL. |
 
-`row_factory` is set to `sqlite3.Row`, and `backend/store/db.py :: _as_dict` converts rows to plain dicts (returning `None` for a `None` row) so callers never leak `sqlite3.Row` objects into JSON serialization. There is no connection pool — each store function opens a connection, works inside a `with` block, and closes.
+`row_factory` is set to `sqlite3.Row`, and `backend/store/db.py :: _as_dict` converts rows to plain dicts (returning `None` for a `None` row) so callers never leak `sqlite3.Row` objects into JSON serialization. There is no connection pool — each store function opens a connection and works inside a `with` block. The `with` commits or rolls back; it does not close the connection, which is closed only when Python frees the object. The users migration's own connection is the one closed explicitly.
 
 ### Timestamps
 
@@ -36,7 +37,7 @@ All timestamp columns are `TEXT`, written by `backend/store/db.py :: _now` as `d
 
 ### Ownership columns and the `"default"` fallback
 
-Six tables carry a `user_id TEXT NOT NULL` column: `projects`, `project_chats`, `global_chats`, `merge_workspaces`, `merge_jobs`, and `auth_sessions`. For the first five, `user_id` is the tenancy key — every read and write in the CRUD layer filters on it, and there is no cross-user fallback (see the docstring on `backend/store/crud.py :: get_project`).
+Eight tables carry a `user_id TEXT NOT NULL` column: `projects`, `project_chats`, `global_chats`, `merge_workspaces`, `merge_jobs`, `aggregations`, `chat_exports`, and `auth_sessions`. For all but `auth_sessions`, `user_id` is the tenancy key — every read and write in the CRUD layer filters on it, and there is no cross-user fallback (see the docstring on `backend/store/crud.py :: get_project`).
 
 Values come from one of two places:
 
@@ -52,13 +53,13 @@ Values come from one of two places:
 
 **None of the `user_id` columns declare a foreign key to `users`.** That is deliberate and load-bearing: `"default"` has no `users` row, so an FK would reject every legacy row. The relationship is application-enforced only.
 
-`backend/store/crud.py`, `global_chat_crud.py`, and `cache.py` all call `_resolve_user()` on entry. `backend/store/merge_crud.py` does **not** — it stores whatever `g.user_id` holds verbatim. In practice the auth middleware guarantees a non-empty value, so the two paths agree, but the merge tables have no `"default"` normalization of their own.
+`backend/store/crud.py`, `global_chat_crud.py`, `chat_turn_persist.py` and `chat_move.py` call `_resolve_user()` wherever they filter on `user_id` (`cache.py` doesn't; its tables have no `user_id`). `backend/store/merge_crud.py`, `aggregation_crud.py` and `export_crud.py` do **not** — they store whatever `g.user_id` holds verbatim. In practice the auth middleware guarantees a non-empty value, so the two paths agree, but the merge, aggregation and export tables have no `"default"` normalization of their own.
 
 ### Migration philosophy
 
 Forward-only and additive. There is no schema version number and no down-migration path. New tables arrive as `CREATE TABLE IF NOT EXISTS` inside the single `executescript` in `backend/store/db.py :: _create_schema`; new columns arrive as bare `ALTER TABLE ... ADD COLUMN` wrapped in `try: / except Exception: pass`, so re-running against an already-migrated database is a no-op.
 
-The `meta` table is not a schema-version table — nothing reads a version from it before deciding what to migrate. The one case this model cannot handle is a table whose *shape* changed: `CREATE TABLE IF NOT EXISTS` sees the name exists and does nothing. `users` has needed that twice, and has a hand-written escape hatch for each: `_reconcile_legacy_users_table` (the pre-authentication shape) and `_migrate_users_to_email_v1` (the qiita-miint and classic_v1 shapes, 2026-10).
+The `meta` table is not a schema-version table — nothing reads a version from it before deciding what to migrate; the one key a migration consults is `workspace_public_preps_v1`, a once-only guard. The one case this model cannot handle is a table whose *shape* changed: `CREATE TABLE IF NOT EXISTS` sees the name exists and does nothing. `users` has needed that twice, and has a hand-written escape hatch for each: `_reconcile_legacy_users_table` (the pre-authentication shape) and `_migrate_users_to_email_v1` (the qiita-miint and classic_v1 shapes, 2026-10).
 
 ### Import-time bootstrap
 
@@ -68,7 +69,7 @@ The last line of `backend/store/db.py` is a bare call:
 _bootstrap()
 ```
 
-Importing anything from `store` — including `from store import get_project` via the facade — opens the database, creates missing tables and indexes, runs every additive `ALTER`, and possibly performs the one-time TinyDB import. There is no explicit `init_db()` to call and no way to import the module without this side effect.
+Importing anything from `store` — including `from store import get_project` via the facade — opens the database, creates missing tables and indexes, runs every additive `ALTER`, and runs the one-time migrations once each. There is no explicit `init_db()` to call and no way to import the module without this side effect.
 
 Consequences worth knowing:
 
@@ -78,7 +79,7 @@ Consequences worth knowing:
 
 ### The public facade
 
-`backend/store/__init__.py` re-exports a flat function surface from `crud`, `global_chat_crud`, `merge_crud`, and `cache`, so callers write `from store import get_project, upsert_study_detail_cache, ...`. Absent from the facade: `auth_store` and `get_setting` in `crud.py` — both imported by fully qualified path (`from store.auth_store import create_session`), which keeps the auth surface visibly separate from the general data surface.
+`backend/store/__init__.py` re-exports a flat function surface from `crud`, `global_chat_crud`, `chat_move`, `chat_turn_persist` (the two history loaders only), `merge_crud`, `aggregation_crud`, `export_crud`, and `cache`, so callers write `from store import get_project, upsert_study_detail_cache, ...`. Absent from the facade: `auth_store`, `get_setting` in `crud.py`, and the turn writers in `chat_turn_persist` — imported by fully qualified path (`from store.auth_store import create_session`, `from store.chat_turn_persist import append_user_message`), which keeps the auth surface visibly separate from the general data surface. A few helpers (`sample_files.py`, `biom_samples.py`) also import `store.cache` directly.
 
 ---
 
@@ -89,7 +90,7 @@ Consequences worth knowing:
 - **Solid line (`--`)** — a foreign key *declared in the DDL* and enforced by SQLite (`PRAGMA foreign_keys = ON` is set on every connection).
 - **Dashed line (`..`)** — a relationship enforced only by application code. SQLite does not know about it, and orphan rows are possible.
 
-There are **8 declared foreign keys** and several conventional relationships.
+There are **10 declared foreign keys** and several conventional relationships.
 
 ```mermaid
 erDiagram
@@ -100,10 +101,10 @@ erDiagram
     users ||..o{ merge_workspaces : "user_id (no FK)"
     users ||..o{ merge_jobs : "user_id (no FK)"
     users ||..o{ aggregations : "user_id (no FK)"
+    users ||..o{ chat_exports : "user_id (no FK)"
 
     projects ||--o{ project_studies : "FK CASCADE"
     projects ||--o{ project_chats : "FK CASCADE"
-    projects ||--o| project_context_summaries : "FK CASCADE"
     project_chats ||--o{ project_chat_messages : "FK CASCADE"
 
     global_chats ||--o{ global_chat_messages : "FK CASCADE"
@@ -133,7 +134,7 @@ erDiagram
 
 **Why `chat_pinned_studies` has no foreign key.** Its `chat_id` is polymorphic: the same column points at `project_chats.chat_id` when `chat_scope = 'project'` and at `global_chats.chat_id` when `chat_scope = 'global'`. SQLite has no conditional or polymorphic foreign keys, so declaring one is not possible without splitting the table in two. The cost is real: deleting a chat cascades its messages but leaves its pin rows behind as orphans (see the table section below).
 
-`study_detail_cache.study_id`, `study_sample_files_cache.study_id` and `biom_sample_cache.artifact_id` reference entities that live in the **Qiita PostgreSQL database**, not in this file. No FK is possible by construction.
+`study_detail_cache.study_id`, `study_sample_files_cache.study_id`, `study_human_reads_cache.study_id` and `biom_sample_cache.artifact_id` reference entities that live in the **Qiita PostgreSQL database**, not in this file. No FK is possible by construction.
 
 ---
 
@@ -154,13 +155,14 @@ Key/value side table. Holds one-off migration markers and, on older databases, t
 
 | Key | Written by | Meaning |
 |---|---|---|
-| `tinydb_imported` | `backend/store/db.py :: _mark_migration` | `'1'` once the TinyDB JSON import has run or been skipped. |
+| `tinydb_imported` | *(nothing)* | Left by the removed one-time TinyDB import, on databases where it ran. Never read. |
 | `users_email_v1` | `backend/store/db.py :: _migrate_users_to_email_v1` | Timestamp of the one-time `users` rebuild into the one-account-per-email shape. Informational: the migration decides it is done from the `users` shape (both `email` and `user_level` columns), not from this key. Absent on a database that was created in the current shape. |
+| `workspace_public_preps_v1` | `backend/store/db.py :: _clear_workspace_preps_v1` | Timestamp of the one-time clear of `project_studies.preps_json` (TKT-105). Unlike `users_email_v1`, this key is the guard: the clear runs only on the boot whose `INSERT OR IGNORE` of the key lands. |
 | `users_classic_v1` | *(nothing, since 2026-10)* | Left by this branch's earlier classic-only migration, on databases where it ran. Never read. |
 | `default_claimed_by`, `default_claimed_at` | *(nothing, since 2026-10-12)* | Left by the removed legacy claim, on databases where it ran. Never read. |
 | `anthropic_api_key` | *(nothing, since 2026-10-12)* | The shared Anthropic key, **in plaintext**, written by the removed `POST /api/settings`. Still read: `config.py :: get_client` and `GET /api/settings` prefer it over `ANTHROPIC_API_KEY`. Delete the row to fall back to the env var. |
 
-**Writes owned by:** `backend/store/db.py :: _migrate_users_to_email_v1`. Rows are never evicted. (`crud.py :: set_setting` was removed with `POST /api/settings`; the TinyDB import that wrote `tinydb_imported` is no longer in `db.py` either.)
+**Writes owned by:** `backend/store/db.py :: _migrate_users_to_email_v1` and `_clear_workspace_preps_v1`. Rows are never evicted. (`crud.py :: set_setting` was removed with `POST /api/settings`; the TinyDB import that wrote `tinydb_imported` is no longer in `db.py` either.)
 
 ---
 
@@ -176,11 +178,11 @@ A user-owned collection of Qiita studies plus its chats. The root of the project
 | `created_at` | TEXT | yes | — | ISO-8601 UTC with `Z` suffix. |
 | `updated_at` | TEXT | yes | — | Bumped on nearly every child mutation, not only on rename. |
 
-**Keys/constraints:** PK on `project_id`. `user_id` is *not* an FK (see Conventions). Four child relationships cascade on delete.
+**Keys/constraints:** PK on `project_id`. `user_id` is *not* an FK (see Conventions). Two child tables reference it with `ON DELETE CASCADE`.
 
-**Writes owned by:** `backend/store/crud.py` — `create_project`, `update_project`, `delete_project`, and `updated_at` bumps inside `add_study_to_project`, `remove_study_from_project`, `create_chat`, `append_chat_messages`, `delete_chat`.
+**Writes owned by:** `backend/store/crud.py` — `create_project`, `update_project`, `delete_project`, and `updated_at` bumps inside `add_study_to_project`, `remove_study_from_project`, `create_chat`, `append_chat_messages`, `delete_chat`; also `backend/store/chat_turn_persist.py :: append_user_message` (an agent turn).
 
-**Lifecycle:** deletion is owner-scoped (`WHERE project_id = ? AND user_id = ?`) and cascades to `project_studies`, `project_chats`, `project_chat_messages` (transitively), and `project_context_summaries`. `updated_at` doubles as the sidebar sort key — hence the child-mutation bumps.
+**Lifecycle:** deletion is owner-scoped (`WHERE project_id = ? AND user_id = ?`) and cascades to `project_studies`, `project_chats`, and `project_chat_messages` (transitively). `updated_at` doubles as the sidebar sort key — hence the child-mutation bumps.
 
 ---
 
@@ -198,9 +200,9 @@ Denormalized copy of the Qiita study metadata a project has collected. Deliberat
 | `pi_email` | TEXT | yes | — | Principal investigator email. |
 | `pi_affiliation` | TEXT | yes | — | Principal investigator affiliation. |
 | `lab_person_name` | TEXT | yes | — | Lab contact name. |
-| `summary_text` | TEXT | yes | — | LLM-generated per-study summary. |
+| `summary_text` | TEXT | yes | — | Per-study summary. Written only at insert, from the study object the request carries; nothing updates it. |
 | `added_at` | TEXT | yes | — | When the study joined the project; the list sort key. |
-| `updated_at` | TEXT | yes | — | Last enrichment/summary write. |
+| `updated_at` | TEXT | yes | — | Last enrichment write. |
 | `data_types` | TEXT | yes | — | *(migration)* Data types, stored as text. |
 | `num_samples` | INTEGER | yes | — | *(migration)* Sample count. |
 | `num_preps` | INTEGER | yes | — | *(migration)* Prep-template count. |
@@ -208,9 +210,9 @@ Denormalized copy of the Qiita study metadata a project has collected. Deliberat
 
 **Keys/constraints:** composite PK `(project_id, study_id)` — a study can appear once per project. FK `project_id → projects(project_id) ON DELETE CASCADE`.
 
-**Writes owned by:** `backend/store/crud.py :: add_study_to_project` (uses `INSERT OR IGNORE`, so re-adding an existing study is a silent no-op and does **not** refresh metadata) and `remove_study_from_project`. Enrichment columns are written by `backend/store/cache.py :: update_project_study_data`; `summary_text` by `backend/store/cache.py :: upsert_project_study_summary`.
+**Writes owned by:** `backend/store/crud.py :: add_study_to_project` (uses `INSERT OR IGNORE`, so re-adding an existing study is a silent no-op and does **not** refresh metadata) and `remove_study_from_project`. Enrichment columns are written by `backend/store/cache.py :: update_project_study_data`, called from `backend/helpers/workspace_studies.py`; `_clear_workspace_preps_v1` nulled `preps_json` once (see [Migration history](#migration-history)).
 
-**Lifecycle:** rows live until the study is removed or the project is deleted. There is no TTL — the snapshot goes stale silently if the underlying Qiita study changes. Adding or removing a study also deletes the project's `project_context_summaries` row, forcing the LLM context summary to be regenerated.
+**Lifecycle:** rows live until the study is removed or the project is deleted. There is no TTL — the snapshot goes stale silently if the underlying Qiita study changes. Removing a study also deletes its pins in the project's chats (the `chat_pinned_studies` rows with `chat_scope = 'project'` whose chat belongs to the project), and project-scope pin reads join current membership, so a pin never outlives the study's place in the project.
 
 ---
 
@@ -225,13 +227,17 @@ A conversation thread scoped to one project.
 | `user_id` | TEXT | no | — | Owner, duplicated from the project for direct filtering. |
 | `title` | TEXT | yes | — | `"New chat"` until the first message; then the first 60 chars of that message immediately; then replaced by an LLM-generated title (`helpers/chat_title.py`) once the first turn finishes. |
 | `created_at` | TEXT | yes | — | Creation timestamp. |
-| `updated_at` | TEXT | yes | — | Last message append; the sidebar sort key. |
+| `updated_at` | TEXT | yes | — | Last message append; the sidebar's sort key after the pin flags. |
+| `is_pinned` | INTEGER | yes | `0` | *(migration)* 1 = pinned to the top of the sidebar list. |
+| `pinned_at` | TEXT | yes | — | *(migration)* When it was pinned; NULL when unpinned. |
+| `is_archived` | INTEGER | yes | `0` | *(migration)* 1 = archived: hidden from the default list, shown under "Show archived". |
+| `archived_at` | TEXT | yes | — | *(migration)* When it was archived; NULL when not. |
 | `compaction_summary` / `compacted_through_id` | TEXT / INTEGER | yes | — | History compaction: the rolling summary of earlier turns, and the message row id it covers through (`helpers/chat_history.py`). |
 | `context_usage` | TEXT | yes | — | JSON: the last agent request's size by part, for the composer's context bar (`helpers/context_usage.py`; written by `chat_turn_persist.persist_context_usage`). NULL until the chat's first agent turn. |
 
 **Keys/constraints:** PK on `chat_id`. FK `project_id → projects(project_id) ON DELETE CASCADE`. `user_id` is redundant with `projects.user_id` but is stored so chat queries filter on both without a join — the CRUD layer consistently uses `WHERE project_id = ? AND user_id = ?`.
 
-**Writes owned by:** `backend/store/crud.py` — `create_chat`, `append_chat_messages` (provisional title + `updated_at`), `delete_chat`; `backend/store/chat_turn_persist.py` — `append_user_message` (provisional title, atomic conditional write) and `set_auto_title` (the LLM title, driven from `helpers/chat_title.py` via `helpers/chat_turn.py`). Cascades to `project_chat_messages` on delete; does **not** cascade to `chat_pinned_studies`, which is left orphaned. Both auto-title writers use a `CASE`/`IN` guard against the current row rather than a stale read, so the provisional write and the LLM write can never clobber each other regardless of which lands first; only an explicit `update_chat_title` PATCH changes the title afterwards. Renaming a chat to exactly the provisional string or to `"New chat"` is indistinguishable from the default, so a later LLM title can still land on it.
+**Writes owned by:** `backend/store/crud.py` — `create_chat`, `append_chat_messages` (provisional title + `updated_at`), `update_chat_title`, `set_chat_pinned`, `set_chat_archived`, `delete_chat`; `backend/store/chat_move.py` (moving a chat between a project and global, or to another project); `backend/store/chat_turn_persist.py` — `append_user_message` (provisional title, atomic conditional write), `append_assistant_message` (`updated_at`), `persist_compaction_state`, `persist_context_usage`, and `set_auto_title` (the LLM title, driven from `helpers/chat_title.py` via `helpers/chat_turn.py`). Cascades to `project_chat_messages` on delete; does **not** cascade to `chat_pinned_studies`, which is left orphaned. Both auto-title writers use a `CASE`/`IN` guard against the current row rather than a stale read, so the provisional write and the LLM write can never clobber each other regardless of which lands first; only an explicit `update_chat_title` PATCH changes the title afterwards. Renaming a chat to exactly the provisional string or to `"New chat"` is indistinguishable from the default, so a later LLM title can still land on it.
 
 ---
 
@@ -245,34 +251,15 @@ Persisted turns of a project chat, including the rendered UI payload for agentic
 | `chat_id` | TEXT | no | — | Owning chat. |
 | `role` | TEXT | no | — | `'user'` or `'assistant'`. Not constrained by a CHECK; normalization happens in Python. |
 | `content` | TEXT | no | — | Message text. |
-| `created_at` | TEXT | yes | — | Write timestamp. Both messages of a pair share one value. |
-| `ui_payload` | TEXT | yes | — | *(migration)* JSON blob for structured rendering — e.g. `{"kind": "agent_segments", "segments": [...]}`. Assistant rows only. |
+| `created_at` | TEXT | yes | — | Write timestamp. The two rows of a `/pin` or `/report` pair share one value; an agent turn's user and assistant rows are written at different times. |
+| `ui_payload` | TEXT | yes | — | *(migration)* JSON blob for structured rendering — e.g. `{"kind": "agent_segments", "segments": [...], "elapsed_s": 12}`. Assistant rows only. |
+| `model_transcript` | TEXT | yes | — | *(migration)* JSON: the turn's normalized tool exchange, replayed to the model in later turns (`helpers/chat_history.py`). Assistant rows of agent turns only; NULL on older rows, whose history then replays as display text only. |
 
 **Keys/constraints:** autoincrement PK. FK `chat_id → project_chats(chat_id) ON DELETE CASCADE`.
 
-**Writes owned by:** `backend/store/crud.py :: _insert_chat_message_pair`, called from `append_chat_messages`. Messages are always written in user/assistant **pairs**, in one transaction — there is no single-message insert path.
+**Writes owned by:** `backend/store/chat_turn_persist.py` for agent turns: `append_user_message` writes the user row alone, before the model runs, and `append_assistant_message` writes the assistant row on completion, or with whatever had arrived on Stop or an error (`helpers/chat_turn.py`). A turn that fails or is stopped before any output keeps its user row alone. Only `/pin` and `/report` turns write a user/assistant **pair** in one transaction, through `backend/store/crud.py :: _insert_chat_message_pair` (called from `append_chat_messages`). `backend/store/chat_move.py` copies rows when a chat moves.
 
-**Lifecycle:** no eviction, no cap, no pruning; history grows unbounded per chat and is removed only with the chat or project. `ui_payload` is decoded on read by `backend/store/crud.py :: _decode_ui`, which returns `None` on malformed JSON rather than raising — a corrupt payload degrades to a plain text message.
-
----
-
-### table-project_context_summaries
-
-One cached LLM-generated summary of a project's whole study set, used to keep chat prompts inside the model's context budget.
-
-| Name | Type | Null | Default | Meaning |
-|---|---|---|---|---|
-| `project_id` | TEXT | no (PK) | — | Owning project. PK, so at most one summary per project. |
-| `summary_text` | TEXT | yes | — | The generated summary. |
-| `source_updated_at` | TEXT | yes | — | The `projects.updated_at` the summary was generated against — the staleness check. |
-| `created_at` | TEXT | yes | — | First generation. |
-| `updated_at` | TEXT | yes | — | Last regeneration. |
-
-**Keys/constraints:** PK on `project_id` (a 1:1 with `projects`). FK `project_id → projects(project_id) ON DELETE CASCADE`.
-
-**Writes owned by:** `backend/store/cache.py :: upsert_project_context_summary` (an `ON CONFLICT DO UPDATE` upsert, which — unlike the study-detail cache — overwrites unconditionally rather than COALESCEing). Deletions come from `backend/store/crud.py` on study add/remove.
-
-**Lifecycle:** explicitly invalidated. `add_study_to_project` and `remove_study_from_project` both `DELETE FROM project_context_summaries WHERE project_id = ?`, so a membership change discards the summary immediately. `source_updated_at` supports a second, softer staleness check against `projects.updated_at`. No TTL.
+**Lifecycle:** no eviction, no cap, no pruning; history grows unbounded per chat and is removed only with the chat or project. `ui_payload` is decoded on read by `backend/store/crud.py :: _decode_ui`, which returns `None` on malformed JSON rather than raising — a corrupt payload degrades to a plain text message. Moving a chat between scopes (`chat_move.py`: global to project, or out of a project) copies its messages without `model_transcript`, and doesn't carry the chat's `compaction_summary`, `compacted_through_id` or `context_usage` to the new row, so a moved chat loses its replayable tool exchanges and starts compaction over (TKT-111).
 
 ---
 
@@ -286,13 +273,17 @@ A conversation thread not scoped to any project — the entry point for the agen
 | `user_id` | TEXT | no | — | Owner. |
 | `title` | TEXT | yes | — | `"New chat"` until the first message; then the first 60 chars of that message immediately; then replaced by an LLM-generated title (`helpers/chat_title.py`) once the first turn finishes. |
 | `created_at` | TEXT | yes | — | Creation timestamp. |
-| `updated_at` | TEXT | yes | — | Last message append; the sidebar sort key. |
+| `updated_at` | TEXT | yes | — | Last message append; the sidebar's sort key after the pin flags. |
+| `is_pinned` | INTEGER | yes | `0` | *(migration)* 1 = pinned to the top of the sidebar list. |
+| `pinned_at` | TEXT | yes | — | *(migration)* When it was pinned; NULL when unpinned. |
+| `is_archived` | INTEGER | yes | `0` | *(migration)* 1 = archived: hidden from the default list, shown under "Show archived". |
+| `archived_at` | TEXT | yes | — | *(migration)* When it was archived; NULL when not. |
 | `compaction_summary` / `compacted_through_id` | TEXT / INTEGER | yes | — | History compaction: the rolling summary of earlier turns, and the message row id it covers through (`helpers/chat_history.py`). |
 | `context_usage` | TEXT | yes | — | JSON: the last agent request's size by part, for the composer's context bar (`helpers/context_usage.py`; written by `chat_turn_persist.persist_context_usage`). NULL until the chat's first agent turn. |
 
 **Keys/constraints:** PK on `chat_id`. No FK at all — global chats have no parent row in this database.
 
-**Writes owned by:** `backend/store/global_chat_crud.py` — `create_global_chat`, `append_global_chat_messages`, `delete_global_chat`. Cascades to `global_chat_messages`; leaves `chat_pinned_studies` rows orphaned, same as project chats.
+**Writes owned by:** `backend/store/global_chat_crud.py` — `create_global_chat`, `append_global_chat_messages`, `update_global_chat_title`, `set_global_chat_pinned`, `set_global_chat_archived`, `delete_global_chat`; `backend/store/chat_move.py`; and the same `backend/store/chat_turn_persist.py` writers as project chats (provisional and LLM titles, `updated_at`, compaction state, context usage). Cascades to `global_chat_messages`; leaves `chat_pinned_studies` rows orphaned, same as project chats.
 
 ---
 
@@ -308,10 +299,11 @@ Persisted turns of a global chat. Structurally identical to `project_chat_messag
 | `content` | TEXT | no | — | Message text. |
 | `created_at` | TEXT | yes | — | Write timestamp. |
 | `ui_payload` | TEXT | yes | — | *(migration)* JSON blob. This is where agentic tool-call segments are frozen for rehydration after a page reload. |
+| `model_transcript` | TEXT | yes | — | *(migration)* JSON: the turn's normalized tool exchange, for model replay. As in `project_chat_messages`. |
 
 **Keys/constraints:** autoincrement PK. FK `chat_id → global_chats(chat_id) ON DELETE CASCADE`.
 
-**Writes owned by:** `backend/store/global_chat_crud.py :: append_global_chat_messages`, which shares `backend/store/crud.py :: _insert_chat_message_pair` with the project path — the two message tables are written by the same function, parameterized by table name. No eviction or cap; same unbounded growth as the project message table.
+**Writes owned by:** the same split as `project_chat_messages`: `backend/store/chat_turn_persist.py` (`append_user_message`, then `append_assistant_message`) for agent turns, and, for `/pin` and `/report` pairs, `backend/store/global_chat_crud.py :: append_global_chat_messages`, which shares `backend/store/crud.py :: _insert_chat_message_pair` with the project path — both writers are parameterized by table name. `chat_move.py` copies rows when a chat moves. No eviction or cap; same unbounded growth as the project message table.
 
 ---
 
@@ -326,7 +318,8 @@ Cached expensive per-study reads from the Qiita PostgreSQL database — prep tem
 | `artifacts_json` | TEXT | yes | — | JSON array of artifacts. |
 | `samples_context` | TEXT | yes | — | Flattened sample metadata as prose, for LLM prompt injection. |
 | `cached_at` | TEXT | yes | — | Last write of *any* column. Drives the TTL check. |
-| `full_samples_json` | TEXT | yes | — | *(migration)* Complete sample metadata, unlimited. |
+| `full_samples_json` | TEXT | yes | — | *(migration)* Sample metadata rows, as many as the writing fetch's limit allowed. |
+| `full_samples_limit` | INTEGER | yes | — | *(migration)* The limit that fetch used. `helpers/qiita_fetch.py` reuses the cached rows when this is at least the limit asked for, or when that fetch returned fewer rows than this limit (the study has no more). |
 | `artifact_graph_json` | TEXT | yes | — | *(migration)* Artifact/job provenance graph nodes. |
 | `prep_metadata_json` | TEXT | yes | — | *(migration)* Map of `str(prep_template_id)` → per-prep metadata summary. |
 | `samples_json` | TEXT | yes | — | *(migration)* Sample list capped at 200 rows, for the study-detail modal. |
@@ -335,11 +328,11 @@ Cached expensive per-study reads from the Qiita PostgreSQL database — prep tem
 
 **Keys/constraints:** PK on `study_id`. No FK — `study_id` points into PostgreSQL.
 
-**Writes owned by:** `backend/store/cache.py :: upsert_study_detail_cache`. Callers span `backend/routes/study_routes.py`, `backend/routes/project_routes.py`, `backend/helpers/qiita_fetch.py`, `backend/helpers/llm_helpers.py`, and `backend/helpers/merge_helpers.py` — each writing a different subset of columns.
+**Writes owned by:** `backend/store/cache.py :: upsert_study_detail_cache`. Callers span `backend/helpers/study_detail.py`, `backend/helpers/workspace_studies.py`, `backend/helpers/qiita_fetch.py`, `backend/helpers/llm_helpers.py`, and `backend/helpers/merge_helpers.py` — each writing a different subset of columns. No route calls the cache directly.
 
-**Lifecycle:** TTL of **6 hours**, checked on read in `backend/store/cache.py :: get_study_detail_cache` against `_STUDY_DETAIL_CACHE_TTL_HOURS`. The constant is hardcoded — **not** environment-tunable. Expiry is lazy and read-side only: an expired row is not deleted, it is merely reported as a miss, and the next write overwrites it in place. Nothing sweeps this table, so it grows to one row per study ever viewed. An unparseable `cached_at` is treated as a hit, not a miss (the `except Exception: pass` in the TTL check falls through to returning the row).
+**Lifecycle:** TTL of **6 hours**, checked on read in `backend/store/cache.py :: get_study_detail_cache` against `_STUDY_DETAIL_CACHE_TTL_HOURS`. The constant is hardcoded — **not** environment-tunable. Expiry is lazy and read-side only: an expired row is not deleted, it is merely reported as a miss, and the next write overwrites it in place. Nothing sweeps this table, so it grows to one row per study ever viewed. An unparseable `cached_at` is treated as a hit, not a miss (`store/cache.py :: _fresh` returns `True` from its `except`).
 
-`backend/routes/study_routes.py` layers a second, content-based staleness check on top of the TTL: it inspects `artifact_graph_json` for the presence of `filepaths` and `command_params` keys and refetches if a cached graph predates those features. That is schema-drift detection inside a JSON blob, not a database concern — but it is the reason a cached row can be discarded before its 6 hours are up.
+`backend/helpers/study_detail.py :: _load` layers a second, content-based staleness check on top of the TTL: it refetches the artifact graph when the cached one is empty, when its first artifact node lacks `filepaths`, `visibility` or `paths_v`, or when its first job node lacks `command_params`. That is schema-drift detection inside a JSON blob, not a database concern — but it is the reason a cached row can be discarded before its 6 hours are up.
 
 ---
 
@@ -353,12 +346,13 @@ Studies explicitly attached to a chat so they are always included in that chat's
 | `chat_scope` | TEXT | no (PK part) | — | `'project'` or `'global'`. Disambiguates which table `chat_id` refers to. |
 | `study_id` | INTEGER | no (PK part) | — | Pinned Qiita study ID. |
 | `pinned_at` | TEXT | yes | — | Pin timestamp; the display sort key (`ORDER BY pinned_at ASC`). |
+| `study_title` | TEXT | yes | — | *(migration)* The study's title at pin time, so the composer chip names it without a PostgreSQL round trip. NULL on rows pinned before the column; readers fall back to the bare ID. |
 
 **Keys/constraints:** composite PK `(chat_id, chat_scope, study_id)`, which makes re-pinning idempotent at the database level in addition to the Python-level check.
 
 **No foreign key exists on this table.** `chat_id` refers to `project_chats` when `chat_scope = 'project'` and to `global_chats` when `chat_scope = 'global'`. SQLite cannot express a conditional foreign key, so the relationship is application-enforced by `backend/store/cache.py :: _normalize_scope`, which coerces any unrecognized scope value to `SCOPE_PROJECT` rather than rejecting it.
 
-**Writes owned by:** `backend/store/cache.py` — `pin_study_to_chat`, `unpin_study_from_chat`. Called from `backend/helpers/qiita_fetch.py` (the `/pin` command flow) and the agentic `pin_study` tool.
+**Writes owned by:** `backend/store/cache.py` — `pin_study_to_chat`, `unpin_study_from_chat`. Pins are written only through `backend/helpers/qiita_fetch.py :: _pin_studies_validated`, which serves the `/pin` command flow, the pin routes and the agentic `pin_study` tool; unpins come from the unpin routes (`helpers/request_utils.py`). `backend/store/crud.py :: remove_study_from_project` deletes a removed study's pins in the project's chats, and `chat_move.py` re-points `chat_scope` when a chat moves. Project-scope reads (`cache.py :: _load_pinned_study_meta`) join the chat's project and its current studies, so a pin for a study no longer in the project never surfaces.
 
 **Lifecycle:** capped at **10 pins per chat** by `PINNED_STUDIES_PER_CHAT_CAP` in `backend/store/cache.py`. The cap is enforced by a read-then-write in `pin_study_to_chat`: it loads existing pins, returns `True` early if the study is already pinned, returns `False` if the count is at the cap, then inserts. Since the check and the insert are separate statements without an explicit transaction, two concurrent pins on the same chat can both pass the cap check — the composite PK prevents duplicates but not a count of 11.
 
@@ -419,7 +413,7 @@ One asynchronous merge execution: its status, its result path, and a frozen snap
 | `job_id` | TEXT | no (PK) | — | Full UUID (not truncated, unlike other IDs here). |
 | `workspace_id` | TEXT | yes | — | Source workspace. Nulled if that workspace is deleted. |
 | `user_id` | TEXT | no | — | Owner. Enforced on every read so a poll or download cannot leak another user's job. |
-| `status` | TEXT | no | `'pending'` | Job state. The only column-level DEFAULT in the whole schema. |
+| `status` | TEXT | no | `'pending'` | Job state. One of the schema's few column-level DEFAULTs; the others are `auth_sessions.source` (`'paste'`) and the `DEFAULT 0` on the four chat flags and on `aggregation_studies.rows_v`. |
 | `error_message` | TEXT | yes | — | Failure detail. |
 | `result_path` | TEXT | yes | — | Filesystem path to the merged output archive. |
 | `workspace_snap` | TEXT | yes | — | JSON snapshot of the workspace's studies at submit time, so the job is reproducible after the workspace changes. |
@@ -492,6 +486,25 @@ Per-sample sequence-file availability of one study, for the Sample Aggregation t
 
 ---
 
+### table-study_human_reads_cache
+
+Which of a study's candidate artifacts Qiita flags (`Artifact.has_human`) as possibly holding human reads, whose files `helpers/artifact_access.py` then shows only to the study's owner, shared users and admins. Reading this takes seconds on a large study, so it is cached; per-viewer rights are never cached.
+
+| Name | Type | Null | Default | Meaning |
+|---|---|---|---|---|
+| `study_id` | INTEGER | no (PK) | — | Qiita study ID. |
+| `candidates_json` | TEXT | yes | — | JSON array of the candidate artifact IDs the check covered. |
+| `human_json` | TEXT | yes | — | JSON array of the IDs among them that are flagged. |
+| `cached_at` | TEXT | yes | — | Last write; drives the 6 h TTL. |
+
+**Keys/constraints:** PK on `study_id`. No FK — `study_id` points into PostgreSQL.
+
+**Writes owned by:** `backend/store/cache.py :: upsert_study_human_reads_cache`, called only by `backend/helpers/artifact_access.py :: human_read_artifact_ids`. Unconditional upsert.
+
+**Lifecycle:** **6 h TTL**, checked on read in `get_study_human_reads_cache` with the same `_fresh()` helper. The candidates themselves are read live on every call, and a cached row is used only when it already covers all of them; a new candidate triggers a fresh check.
+
+---
+
 ### table-aggregations
 
 A user's named Sample Aggregation — a set of samples grouped by study, exported as one list of per-sample sequence files (`GET /api/aggregations/<id>/export.<csv|tsv|xlsx>`).
@@ -504,7 +517,6 @@ A user's named Sample Aggregation — a set of samples grouped by study, exporte
 | `created_at` | TEXT | yes | — | UTC ISO-8601. |
 | `updated_at` | TEXT | yes | — | Bumped by every mutation (`_touch`), including sample toggles. |
 | `file_filter_json` | TEXT | yes | — | *(migration)* **Unused since 2026-09-30.** Held one Data type / Processing / Artifact filter for the whole aggregation; the filter is now per study (`aggregation_studies.file_filter_json`). Bootstrap copies any value left here to the aggregation's studies, without artifact picks, then nulls it (`store/db.py :: _move_aggregation_filters_to_studies`). |
-
 | `chat_id` | TEXT | yes | — | *(migration, 2026-10-02)* Set while this is a chat's temporary aggregation (`helpers/aggregation_tools.py`); NULL once saved (`save_chat_aggregation`). |
 | `chat_scope` | TEXT | yes | — | *(migration)* `global` or `project`, with `chat_id`. |
 
@@ -529,15 +541,15 @@ One row per study in an aggregation — a header snapshot taken from the Browse 
 | `num_samples` | INTEGER | yes | — | Number of samples of the study when it was added (sentinel excluded). |
 | `num_preps` | INTEGER | yes | — | Snapshot. |
 | `fastq_artifact_count` | INTEGER | yes | — | `per_sample_FASTQ` + `FASTA` artifacts at add time (`helpers/fastq_manifest.count_fastq_artifacts`). Column name predates the FASTA branch. |
-| `study_abstract` | TEXT | yes | — | Snapshot (ALTER 13). |
-| `pi_name` | TEXT | yes | — | Snapshot (ALTER 14). |
-| `pi_affiliation` | TEXT | yes | — | Snapshot (ALTER 15). |
-| `year` | INTEGER | yes | — | Year the study was added to Qiita, `first_contact` (ALTER 16). |
-| `is_gold` | INTEGER | yes | — | 0/1 (ALTER 17). |
+| `study_abstract` | TEXT | yes | — | Snapshot (ALTER 31). |
+| `pi_name` | TEXT | yes | — | Snapshot (ALTER 32). |
+| `pi_affiliation` | TEXT | yes | — | Snapshot (ALTER 33). |
+| `year` | INTEGER | yes | — | Year the study was added to Qiita, `first_contact` (ALTER 34). |
+| `is_gold` | INTEGER | yes | — | 0/1 (ALTER 35). |
 | `added_at` | TEXT | yes | — | Insert time; the tab orders by it. |
 | `rows_v` | INTEGER | yes | `0` | *(migration)* `1` = this study's selection lives in `aggregation_files`; `0` = still the legacy per-sample `aggregation_samples`, converted lazily by `migrate_study_rows` the first time a route needs it. New studies are created with `1`. |
 | `file_rows` | INTEGER | yes | — | *(migration)* How many `(sample, artifact)` rows the study had when added / migrated — the "K / N rows" badge's denominator; NULL until migrated. |
-| `file_filter_json` | TEXT | yes | — | *(migration, ALTER 20)* This study's `{"data_types": [...], "processing": [...], "artifacts": [...]}` — its sample-table toolbar pickers; empty or NULL = any. Narrows only this study's table and its rows in the export. Exposed as `studies[].file_filter` by `_studies`; written by `set_study_file_filter`. Kept when the study is re-added. |
+| `file_filter_json` | TEXT | yes | — | *(migration, ALTER 37)* This study's `{"data_types": [...], "processing": [...], "artifacts": [...]}` — its sample-table toolbar pickers; empty or NULL = any. Narrows only this study's table and its rows in the export. Exposed as `studies[].file_filter` by `_studies`; written by `set_study_file_filter`. Kept when the study is re-added. |
 
 **Keys/constraints:** composite PK `(aggregation_id, study_id)` — `INSERT OR IGNORE` makes re-adding a study idempotent; FK → `aggregations` `ON DELETE CASCADE`.
 
@@ -636,21 +648,24 @@ Expiry and revocation are evaluated read-side in `get_session_by_token`, which r
 
 ## Indexes
 
-The indexes below are created inside the `executescript` in `backend/store/db.py :: _create_schema`, as `CREATE INDEX IF NOT EXISTS` — except `idx_users_principal`, which `_bootstrap` creates (`CREATE UNIQUE INDEX IF NOT EXISTS`) only once `users` has the current shape, after the `users` migration (which also creates it after its rebuild); an older `users` table may lack the column.
+The indexes below are created inside the `executescript` in `backend/store/db.py :: _create_schema`, as `CREATE INDEX IF NOT EXISTS` — except two. `idx_aggregations_chat` is created after the ALTERs, because its columns come from them. `idx_users_principal` is created by `_bootstrap` (`CREATE UNIQUE INDEX IF NOT EXISTS`) only once `users` has the current shape, after the `users` migration (which also creates it after its rebuild); an older `users` table may lack the column.
 
 | Name | Table | Columns | Query it serves |
 |---|---|---|---|
-| `idx_projects_user_updated` | `projects` | `user_id, updated_at DESC` | `backend/store/crud.py :: list_projects` — the sidebar project list, `WHERE user_id = ? ORDER BY updated_at DESC`. Composite order exactly matches the query. |
+| `idx_projects_user_updated` | `projects` | `user_id, updated_at DESC` | `backend/store/crud.py :: list_projects` — the sidebar project list, `WHERE user_id = ? ORDER BY updated_at DESC, created_at DESC`. Covers the filter and the leading sort key; `created_at` is only a tie-breaker. |
 | `idx_project_studies_project` | `project_studies` | `project_id, updated_at DESC` | `backend/store/crud.py :: _load_project_studies` filters on `project_id`. Note the query orders by `added_at DESC, study_id ASC`, **not** `updated_at` — so only the leading `project_id` column of this index is actually used, and the sort still requires a pass. |
 | `idx_project_studies_study` | `project_studies` | `study_id` | Reverse lookup: which projects contain a given study. No query in the store layer uses this — it is the composite PK's missing second half, available for ad-hoc and cross-project queries. |
-| `idx_project_chats_project_updated` | `project_chats` | `project_id, updated_at DESC` | `backend/store/crud.py :: _load_project_chats` and `list_chats` — `WHERE project_id = ? ORDER BY updated_at DESC`. Exact match. |
-| `idx_global_chats_user_updated` | `global_chats` | `user_id, updated_at DESC` | `backend/store/global_chat_crud.py :: list_global_chats` — `WHERE user_id = ? ORDER BY updated_at DESC`. Exact match. |
-| `idx_chat_pins` | `chat_pinned_studies` | `chat_id, chat_scope` | `backend/store/cache.py :: _load_pinned_studies` — `WHERE chat_id = ? AND chat_scope = ?`. Redundant with the leading two columns of the composite PK; SQLite can serve this query from either. |
+| `idx_project_chats_project_updated` | `project_chats` | `project_id, updated_at DESC` | `backend/store/crud.py :: _load_project_chats` and `list_chats` — `WHERE project_id = ?` (plus `user_id` in `list_chats`) `AND COALESCE(is_archived, 0) = 0` unless archived chats are asked for, `ORDER BY COALESCE(is_pinned, 0) DESC, pinned_at DESC, updated_at DESC, created_at DESC`. Only the leading `project_id` column helps; the sort needs its own pass. |
+| `idx_global_chats_user_updated` | `global_chats` | `user_id, updated_at DESC` | `backend/store/global_chat_crud.py :: list_global_chats` — `WHERE user_id = ? AND COALESCE(is_archived, 0) = 0` (unless archived chats are asked for), with the same pinned-first `ORDER BY`. Only the leading `user_id` column helps; the sort needs its own pass. |
+| `idx_chat_pins` | `chat_pinned_studies` | `chat_id, chat_scope` | `backend/store/cache.py :: _load_pinned_study_meta` — `WHERE chat_id = ? AND chat_scope = ?`. Redundant with the leading two columns of the composite PK; SQLite can serve this query from either. |
 | `idx_merge_ws_user` | `merge_workspaces` | `user_id, updated_at DESC` | `backend/store/merge_crud.py :: list_workspaces` — `WHERE user_id = ? ORDER BY updated_at DESC`. Exact match. |
 | `idx_merge_jobs_ws` | `merge_jobs` | `workspace_id, created_at DESC` | `backend/store/merge_crud.py :: list_merge_jobs` — `WHERE workspace_id = ? AND user_id = ? ORDER BY created_at DESC`. Covers the workspace filter and the sort; the `user_id` predicate is a residual check. |
 | `idx_merge_jobs_user` | `merge_jobs` | `user_id, created_at DESC` | No store-layer query filters `merge_jobs` by `user_id` alone — `get_merge_job` uses the PK plus a `user_id` residual, and `list_merge_jobs` leads with `workspace_id`. This index appears to be provisioned for a per-user job history view that does not exist yet. |
+| `idx_aggregations_user` | `aggregations` | `user_id, updated_at DESC` | `backend/store/aggregation_crud.py :: list_aggregations` — `WHERE user_id = ? ORDER BY updated_at DESC`. Exact match. |
+| `idx_aggregations_chat` | `aggregations` | `chat_id, chat_scope` | `backend/store/aggregation_crud.py :: get_chat_aggregation` (`WHERE user_id = ? AND chat_id = ? AND chat_scope = ?`) and `delete_chat_aggregations` — finding a chat's temporary aggregation. |
+| `idx_chat_exports_chat` | `chat_exports` | `chat_id, chat_scope` | `backend/store/export_crud.py :: delete_chat_exports` and `chat_move.py`'s scope update — `WHERE chat_id = ? AND chat_scope = ?`. |
 | `idx_users_principal` | `users` | `principal_idx` `WHERE principal_idx IS NOT NULL` (`UNIQUE`) | `backend/store/auth_store.py :: resolve_user` — `WHERE principal_idx = ?` (the "already held" check before recording a principal). Its real job is the constraint: at most one account per qiita-miint principal. |
-| `idx_auth_sessions_user` | `auth_sessions` | `user_id` | Serves the `ON DELETE CASCADE` from `users`, and any "revoke all sessions for this user" sweep. No store-layer read currently queries sessions by `user_id`. |
+| `idx_auth_sessions_user` | `auth_sessions` | `user_id` | Serves the `ON DELETE CASCADE` from `users`, and `backend/store/auth_store.py :: revoke_user_sessions` (`WHERE user_id = ? AND revoked_at IS NULL`). No store-layer read queries sessions by `user_id`. |
 | `idx_auth_sessions_expiry` | `auth_sessions` | `absolute_expires_at` | `backend/store/auth_store.py :: purge_expired_sessions` — `WHERE absolute_expires_at < ? OR (revoked_at IS NOT NULL AND revoked_at < ?)`. The `OR` on an unindexed `revoked_at` means the sweep may scan the table anyway, which is fine at its size. The one index in the schema that exists purely for a maintenance sweep rather than a user-facing read. |
 
 There are no expression indexes. The one partial index is `idx_users_principal`. Beyond those implied by primary keys, the `UNIQUE` indexes are `idx_users_principal` and SQLite's automatic one for `users.email` (2026-10).
@@ -700,7 +715,7 @@ A success deletes the email's row, and decrements the client's (clearing a block
 
 ## Migration history
 
-Everything below runs on **every** import of `store`, in this exact order, inside `_bootstrap()`: steps 1–3 in `_create_schema()`, then step 4.
+Everything below runs on **every** import of `store`, in this exact order, inside `_bootstrap()`: steps 1–3 in `_create_schema()`, then step 4, then `idx_users_principal` (see [Indexes](#indexes)), then step 5.
 
 ### 1. `_reconcile_legacy_users_table(conn)`
 
@@ -715,11 +730,11 @@ The reconciliation:
 3. Guard: if `auth_sessions` exists and holds any rows, **return without touching anything** and leave it to a human. The author notes this is impossible in practice, since `upsert_user` always failed before a session could be created.
 4. Otherwise: `DROP TABLE IF EXISTS auth_sessions`, `DROP TABLE IF EXISTS users_legacy_pre_auth`, then `ALTER TABLE users RENAME TO users_legacy_pre_auth`.
 
-The rename rather than a drop is deliberate — the legacy rows are preserved non-destructively. This means a reconciled database contains a 17th table, `users_legacy_pre_auth`, which is not part of the schema and is never read.
+The rename rather than a drop is deliberate — the legacy rows are preserved non-destructively. This means a reconciled database contains a 23rd table, `users_legacy_pre_auth`, which is not part of the schema and is never read.
 
 ### 2. `conn.executescript(...)` — tables and indexes
 
-One script creating all 20 tables and all 12 indexes with `IF NOT EXISTS`. Idempotent by construction. The ordering inside the script is loosely historical: the project/chat core first, then the six original indexes, then the merge tables (each followed by its own index), then `biom_sample_cache`, then the auth pair.
+One script creating all 22 tables and 13 of the 15 indexes with `IF NOT EXISTS` (the other two are covered under [Indexes](#indexes)). Idempotent by construction. The ordering inside the script is loosely historical: the project/chat core first, then the six original indexes, then the merge tables (each followed by its own index), then the aggregation tables, `chat_exports`, `biom_sample_cache`, `study_sample_files_cache` and `study_human_reads_cache`, then the auth pair.
 
 ### 3. Additive `ALTER TABLE` statements
 
@@ -728,23 +743,31 @@ Each wrapped in `try: / except Exception: pass`, in this order:
 | Order | Table | Column | Added for |
 |---|---|---|---|
 | 1–4 | `project_studies` | `data_types TEXT`, `num_samples INTEGER`, `num_preps INTEGER`, `preps_json TEXT` | Study enrichment — lets the sidebar and LLM context show data types and sample counts without a PostgreSQL round trip. Written by `update_project_study_data`. |
-| 5 | `study_detail_cache` | `full_samples_json TEXT` | Complete (uncapped) sample metadata, written by `backend/helpers/qiita_fetch.py`. |
-| 6 | `study_detail_cache` | `artifact_graph_json TEXT` | Artifact/job provenance graph, written by `backend/routes/study_routes.py`. |
-| 7 | `study_detail_cache` | `prep_metadata_json TEXT` | Per-prep metadata summaries, fetched by a thread pool in `backend/routes/study_routes.py`. |
-| 8 | `study_detail_cache` | `samples_json TEXT` | Sample list capped at 200, for the study-detail modal. |
-| 9 | `study_detail_cache` | `total_samples INTEGER` | True total count paired with the capped `samples_json`, so the UI can show "200 of N". |
-| 10 | `merge_workspace_studies` | `chosen_artifact_ids TEXT` | Multi-artifact merge selection, superseding the scalar `chosen_artifact_id`. Old rows are handled at read time by `_hydrate_study` rather than backfilled. |
-| 11–12 | `project_chat_messages`, `global_chat_messages` | `ui_payload TEXT` | Structured rendering payloads — this is what persists agentic tool-call segments across a page reload. |
-| 13–17 | `aggregation_studies` | `study_abstract TEXT`, `pi_name TEXT`, `pi_affiliation TEXT`, `year INTEGER`, `is_gold INTEGER` | Study-header snapshot so the Sample Aggregation tab renders Browse-style cards without a Qiita round trip (2026-09-12). |
-| 18 | `study_detail_cache` | `sample_files_json TEXT` | Per-sample FASTQ/FASTA availability map (2026-09-13). **Unused since 2026-09-24**, when the map moved to its own `study_sample_files_cache` table (TKT-086). |
-| 19 | `aggregations` | `file_filter_json TEXT` | The aggregation's saved Data type / Processing filter (2026-09-24). **Unused since 2026-09-30**, when the filter moved to each study. |
-| 20 | `aggregation_studies` | `file_filter_json TEXT` | Each study's own Data type / Processing / Artifact filter (2026-09-30). |
-| — | `aggregations` | `chat_id TEXT`, `chat_scope TEXT` | A chat's temporary aggregation (2026-10-02); NULL = saved. |
-| — | `auth_sessions` | `password_fp TEXT` | SHA-256 of the account's bcrypt hash at login, so a password changed on classic Qiita revokes the session (2026-10-12). Also in the `CREATE TABLE`. |
+| 5 | `study_detail_cache` | `full_samples_json TEXT` | Sample metadata rows, written by `backend/helpers/qiita_fetch.py`. |
+| 6 | `study_detail_cache` | `full_samples_limit INTEGER` | The row limit of the fetch that wrote `full_samples_json`, so a later, larger request knows whether the cached rows are enough. |
+| 7 | `study_detail_cache` | `artifact_graph_json TEXT` | Artifact/job provenance graph, written by `backend/helpers/study_detail.py`. |
+| 8 | `study_detail_cache` | `prep_metadata_json TEXT` | Per-prep metadata summaries, fetched by a thread pool in `backend/helpers/study_detail.py`. |
+| 9 | `study_detail_cache` | `samples_json TEXT` | Sample list capped at 200, for the study-detail modal. |
+| 10 | `study_detail_cache` | `total_samples INTEGER` | True total count paired with the capped `samples_json`, so the UI can show "200 of N". |
+| 11 | `merge_workspace_studies` | `chosen_artifact_ids TEXT` | Multi-artifact merge selection, superseding the scalar `chosen_artifact_id`. Old rows are handled at read time by `_hydrate_study` rather than backfilled. |
+| 12–13 | `project_chat_messages`, `global_chat_messages` | `ui_payload TEXT` | Structured rendering payloads — this is what persists agentic tool-call segments across a page reload. |
+| 14 | `chat_pinned_studies` | `study_title TEXT` | The pinned study's title, so the composer chip can name it without a PostgreSQL round trip. |
+| 15–18 | `project_chats` | `is_pinned INTEGER DEFAULT 0`, `pinned_at TEXT`, `is_archived INTEGER DEFAULT 0`, `archived_at TEXT` | The sidebar's pin and archive flags. |
+| 19–22 | `global_chats` | the same four | The same, for global chats. |
+| 23–24 | `project_chat_messages`, `global_chat_messages` | `model_transcript TEXT` | The turn's normalized tool exchange, replayed to the model; NULL on older rows. |
+| 25–28 | `project_chats`, `global_chats` | `compaction_summary TEXT`, `compacted_through_id INTEGER` (each) | History compaction (`helpers/chat_history.py`). |
+| 29–30 | `project_chats`, `global_chats` | `context_usage TEXT` | The composer's context bar (`helpers/context_usage.py`). |
+| 31–35 | `aggregation_studies` | `study_abstract TEXT`, `pi_name TEXT`, `pi_affiliation TEXT`, `year INTEGER`, `is_gold INTEGER` | Study-header snapshot so the Sample Aggregation tab renders Browse-style cards without a Qiita round trip (2026-09-12). |
+| 36 | `aggregations` | `file_filter_json TEXT` | The aggregation's saved Data type / Processing filter (2026-09-24). **Unused since 2026-09-30**, when the filter moved to each study. |
+| 37 | `aggregation_studies` | `file_filter_json TEXT` | Each study's own Data type / Processing / Artifact filter (2026-09-30). |
+| 38–39 | `aggregation_studies` | `rows_v INTEGER DEFAULT 0`, `file_rows INTEGER` | Which store holds the study's selection (`aggregation_files` or the legacy `aggregation_samples`), and the "K / N rows" badge's denominator. |
+| 40–41 | `aggregations` | `chat_id TEXT`, `chat_scope TEXT` | A chat's temporary aggregation (2026-10-02); NULL = saved. |
+| 42 | `study_detail_cache` | `sample_files_json TEXT` | Per-sample FASTQ/FASTA availability map (2026-09-13). **Unused since 2026-09-24**, when the map moved to its own `study_sample_files_cache` table (TKT-086). |
+| 43 | `auth_sessions` | `password_fp TEXT` | SHA-256 of the account's bcrypt hash at login, so a password changed on classic Qiita revokes the session (2026-10-12). Also in the `CREATE TABLE`. |
 
-After the ALTERs, `_move_aggregation_filters_to_studies` copies any remaining `aggregations.file_filter_json` to that aggregation's studies whose own filter is still NULL, with `artifacts` emptied, and then nulls the aggregation's value. A second boot finds nothing to move, and a study added later starts unfiltered.
+After the ALTERs, `_create_schema` creates `idx_aggregations_chat`, and `_move_aggregation_filters_to_studies` copies any remaining `aggregations.file_filter_json` to that aggregation's studies whose own filter is still NULL, with `artifacts` emptied, and then nulls the aggregation's value. A second boot finds nothing to move, and a study added later starts unfiltered. Last, any legacy ciphertext left in `auth_sessions.pat_encrypted` is blanked.
 
-Six of the twenty target `study_detail_cache`, which is why the COALESCE upsert pattern below matters so much: that table grew one column at a time, each added by a different feature with its own caller.
+Seven of the 43 target `study_detail_cache`, which is why the COALESCE upsert pattern below matters so much: that table grew one column at a time, each added by a different feature with its own caller.
 
 ### 4. `_migrate_users_to_email_v1()` — the `users` rebuild (one time, 2026-10)
 
@@ -762,13 +785,9 @@ Runs after `_create_schema` has committed, on its **own** autocommit connection.
 
 Any exception before `COMMIT` rolls back and leaves the old table untouched; it also fails the boot, so a broken migration presents as a worker that won't start. The `UNIQUE` on `email` comes with the new `CREATE TABLE`.
 
-### 5. TinyDB import (one time only)
+### 5. `_clear_workspace_preps_v1(conn)` — one time (TKT-105)
 
-After `_create_schema`, `_bootstrap()` calls `_should_migrate(conn)`, which returns `True` only when **both**: `meta.tinydb_imported` is not `'1'`, and `projects` is empty. If so, `_migrate_from_tinydb` reads `backend/data/projects.json`, falling back to `/tmp/qiita-experiment/projects.json`, and replays each document — project documents through `_insert_project_doc`, and documents whose `bucket_type` starts with `global_chats::` through `_insert_global_bucket`. Then `_mark_migration` sets `meta.tinydb_imported = '1'`.
-
-If the marker is absent but `projects` is non-empty, `_bootstrap()` sets the marker anyway without importing — that is the branch that stamps an already-populated pre-marker database as done.
-
-`_parse_tinydb_docs` swallows all exceptions and returns `[]`, so a corrupt or unreadable JSON file is indistinguishable from an absent one, and the import is silently marked complete.
+Runs last, on a fresh connection. Workspace rows enriched before 2026-10-27 held every prep of the study in `project_studies.preps_json`, not only the preps with a public artifact. The step tries `INSERT OR IGNORE` of `meta.workspace_public_preps_v1`. If the row lands, the key was absent, so it sets `preps_json` to `NULL` on every `project_studies` row; enrichment (adding the study, or the workspace's refresh) writes back only preps with a public artifact. The insert takes the write lock first, so one worker does the clear, and on every later boot the insert is ignored and nothing else happens.
 
 ---
 
@@ -776,20 +795,20 @@ If the marker is absent but `projects` is non-empty, `_bootstrap()` sets the mar
 
 Worth understanding on its own, because it is the most reusable idea in the store and it appears in three places.
 
-**The problem.** `study_detail_cache` holds nine payload columns filled by five different callers at five different moments. `backend/routes/study_routes.py` fetches preps and artifacts on the first modal open; then the artifact graph; then per-prep metadata via a thread pool; then a capped sample list. `backend/helpers/qiita_fetch.py` writes the full sample list on a different code path. `backend/helpers/llm_helpers.py` writes only `samples_context`.
+**The problem.** `study_detail_cache` holds nine live payload columns (plus the unused `sample_files_json`) filled by five different callers at five different moments. `backend/helpers/study_detail.py` fetches preps and artifacts on the first modal open; then the artifact graph; then per-prep metadata via a thread pool; then a capped sample list and `samples_context`. `backend/helpers/qiita_fetch.py` writes the full sample list and its limit on a different code path. `backend/helpers/llm_helpers.py` writes only `samples_context`; `backend/helpers/workspace_studies.py` and `backend/helpers/merge_helpers.py` write preps and artifacts when they miss, and `workspace_studies.py` also `samples_context`.
 
 A conventional upsert forces every one of those callers to either supply all nine columns — meaning each must fetch data it does not need — or to read-modify-write, which is two round trips and a lost-update race between the four Gunicorn workers.
 
-**The solution.** `backend/store/cache.py :: upsert_study_detail_cache` makes `None` mean "leave this column alone" by COALESCEing each field against its own existing value in the conflict branch:
+**The solution.** `backend/store/cache.py :: upsert_study_detail_cache` makes `None` mean "leave this column alone" by COALESCEing each field against its own existing value in the conflict branch. Abridged — the real statement does this for all nine payload columns:
 
 ```sql
-INSERT INTO study_detail_cache(study_id, preps_json, artifacts_json, samples_json, total_samples, cached_at)
-VALUES(?, ?, ?, ?, ?, ?)
+INSERT INTO study_detail_cache(study_id, preps_json, artifacts_json, …, full_samples_limit, cached_at)
+VALUES(?, ?, ?, …, ?, ?)
 ON CONFLICT(study_id) DO UPDATE SET
     preps_json     = COALESCE(excluded.preps_json,     study_detail_cache.preps_json),
     artifacts_json = COALESCE(excluded.artifacts_json, study_detail_cache.artifacts_json),
-    samples_json   = COALESCE(excluded.samples_json,   study_detail_cache.samples_json),
-    total_samples  = COALESCE(excluded.total_samples,  study_detail_cache.total_samples),
+    -- … the same for samples_context, full_samples_json, artifact_graph_json,
+    --   prep_metadata_json, samples_json, total_samples, full_samples_limit …
     cached_at      = excluded.cached_at
 ```
 
@@ -814,7 +833,7 @@ First, `None` and "explicitly clear this column" become indistinguishable — th
 
 Second, `cached_at` is the one field assigned unconditionally: `cached_at = excluded.cached_at`. The TTL is therefore per-row, not per-column. Writing one fresh column resets the 6-hour clock for every other column in that row, including columns that were already hours old — so a row can be reported as a cache hit while some of its payload is older than the TTL nominally allows.
 
-Third, and sharpest in practice: a row existing is not the same as a row holding what a given reader needs. From 2026-09-13 to 2026-09-24, the aggregation tab's availability map was written here with `preps_json`/`artifacts_json` as `None`, often as the *first* writer for a study whose modal had never been opened. `backend/routes/study_routes.py` and `backend/routes/project_routes.py` branched on `if cached:`, so they read that row as a full hit, `json.loads(None or "[]")` gave `[]`, and `study_routes.py` then persisted the `"[]"` back via COALESCE. Fixed in TKT-086: the map has its own table ([`study_sample_files_cache`](#table-study_sample_files_cache)), and both readers now key on the column, treating `NULL` **and** `"[]"` as a miss (a public study always has a prep), which also heals rows poisoned before the fix. Any reader added against this table must check its own column, not row truthiness; `merge_helpers.py`, `artifact_routes.py` and `llm_helpers.py` already do.
+Third, and sharpest in practice: a row existing is not the same as a row holding what a given reader needs. From 2026-09-13 to 2026-09-24, the aggregation tab's availability map was written here with `preps_json`/`artifacts_json` as `None`, often as the *first* writer for a study whose modal had never been opened. `backend/routes/study_routes.py` and `backend/routes/project_routes.py` branched on `if cached:`, so they read that row as a full hit, `json.loads(None or "[]")` gave `[]`, and `study_routes.py` then persisted the `"[]"` back via COALESCE. Fixed in TKT-086: the map has its own table ([`study_sample_files_cache`](#table-study_sample_files_cache)), and both readers (since moved to `backend/helpers/study_detail.py` and `backend/helpers/workspace_studies.py`) now key on the column, treating `NULL` **and** `"[]"` as a miss (a public study always has a prep), which also heals rows poisoned before the fix. Any reader added against this table must check its own column, not row truthiness; `merge_helpers.py`, `qiita_fetch.py` and `llm_helpers.py` already do.
 
 ---
 

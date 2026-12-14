@@ -3,7 +3,7 @@
 Previously any exception mid-turn killed the whole turn (and, before the
 durable-persistence work, everything the user typed). run_with_retry wraps a
 provider call + stream-drain closure: transient failures back off and retry
-(2s → 4s → 8s at the defaults), terminal ones re-raise immediately, and a
+(3 attempts, waiting 2s then 4s, at the defaults), terminal ones re-raise immediately, and a
 failure AFTER any output already streamed is never retried — retrying would
 duplicate content the client already rendered; the route's error handler and
 durable partial-persistence take over instead.

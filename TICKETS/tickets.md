@@ -96,13 +96,18 @@ This predates the agentic tool-calling loop. Global chat now uses the OpenAI too
 
 ### Plan
 
-- Manually re-test the multi-turn filter scenario on the agentic path (`qwen3`)
+- Manually re-test the multi-turn filter scenario on the agentic path (`minimax-m2`, the default)
 - If context is retained, close this ticket
 - If not, investigate history truncation vs `context_budget_chars(model)` in `config.py`
 
+**Update (2026-12-14):** web chat no longer windows history. Each turn replays every stored
+turn since the compaction anchor, with its tool transcript (`helpers/chat_history.py ::
+prepare_history`), and an LLM summary replaces older turns once they exceed the budget (newest
+`HISTORY_KEEP_VERBATIM_TOKENS` = 20000 kept verbatim, `HISTORY_COMPACTION_RESERVE_TOKENS` = 16384
+reserved). The 10-message cap survives only in the agent harness and `llm_chat` / `llm_chat_stream` (titles, the `/pin` acknowledgement, the summarizer). The default model
+is now `minimax-m2`; re-test there.
+
 ---
-
-
 
 ## TKT-006: Pin Studies in Chat Bar + Enter to Start Global Chat
 
@@ -159,9 +164,11 @@ Everything else in `qiita_db/` (~15 MB, 80+ modules) and `qiita_core/` is dead w
 - Verify tests pass and no `ImportError` at startup
 - `git rm -r qiita_db/ qiita_core/`
 
+**Update (2026-12-14):** one `TRN` call site remains, `helpers/sample_search.py ::
+_get_candidate_ids`; the other three importers above moved to the pooled helpers. `qiita_core`'s
+`qiita_config` is still imported by `helpers/pg_pool.py`, `helpers/qiita_accounts.py` and `helpers/sample_search.py`.
+
 ---
-
-
 
 ## TKT-009: DuckDB / MIINT
 
@@ -628,9 +635,16 @@ the studies it adds. The top 5 results' `/detail` is preloaded one at a time. Th
 hides the latency from first paint; the server-side cost is unchanged, so this ticket
 and TKT-080 stand.
 
+**Update (2026-12-14):** re-measured 2026-12-12 in-process on barnacle against live Qiita (the
+15 queries above, `/api/search` through `run.app.test_request_context`, since the benchmark
+scripts can't sign in — TKT-046). Fast pass (`deep_search=false`): p50 1.1 s, range 0.22–15.3 s.
+Deep pass: p50 21.5 s, range 16.4–31.0 s. The text SQL itself took 73–227 ms; 93–99% of the fast
+pass is the sample-metadata re-rank, because `/api/search` calls `finalize_search_results →
+score_studies_sample_layer` whether or not `deep_search` is set (`routes/study_routes.py`). Study
+10317 (41,600 samples) hits the 15 s probe timeout every time. Skipping the sample layer on the
+fast pass would make it the text-only pass the frontend assumes; re-benchmark after.
+
 ---
-
-
 
 ## TKT-025: Remove Unused `_qiita_fetch()` Helper — REVISED
 
@@ -921,9 +935,9 @@ slash commands added only ~10 lines (new code went to `chat_slash.js`).
 - `qiita_explore/frontend/js/app_state.js`
 - New split files in `qiita_explore/frontend/js/`
 
+**Update (2026-12-14):** the line cap is now 750 (CLAUDE.md); this file is 1052 lines and still over it.
+
 ---
-
-
 
 ## TKT-037: Split `app_render.js` (601 → ~200 lines)
 
@@ -960,9 +974,9 @@ only call sites here.
 - `qiita_explore/frontend/js/app_render.js`
 - New split files in `qiita_explore/frontend/js/`
 
+**Update (2026-12-14):** the line cap is now 750 (CLAUDE.md); this file is 862 lines and still over it.
+
 ---
-
-
 
 ## TKT-038: Split `components.js` (689 → ~250 lines)
 
@@ -998,9 +1012,9 @@ Now **738 lines** — still over cap, number stale, conclusion unchanged.
 - `qiita_explore/frontend/js/components.js`
 - New split files in `qiita_explore/frontend/js/`
 
+**Update (2026-12-14):** the line cap is now 750 (CLAUDE.md); this file is 813 lines and still over it.
+
 ---
-
-
 
 ## TKT-039: Split `agent_tools.py` (548 → ~250 lines)
 
@@ -1439,9 +1453,11 @@ against the public `/api/auth/me`. The benchmark scripts are still unauthenticat
 - `.gitignore`
 - Documented in `docs/09-operations.md` § routine maintenance
 
+**Update (2026-12-14):** `tests/benchmarks/search_latency.py` is also stale beyond auth: it posts to
+a hardcoded `http://localhost:5001` and counts `r.json().get("studies")`, but `/api/search` returns
+its rows under `results`, so every query reports 0 studies.
+
 ---
-
-
 
 ## TKT-047: Unit Tests Fail Unless `QIITA_EXPLORE_ALLOWED_ORIGINS` Is Manually Cleared
 
@@ -1869,7 +1885,7 @@ have differing column lists, so a full merge into one dynamic query may not be w
 ## TKT-059: Duplicated SSE Segment-Building Loop (`chat_routes.py` / `global_chat_routes.py`)
 
 **Severity:** Medium
-**Status:** Open
+**Status:** Resolved (checked 2026-12-14)
 
 ### Description
 
@@ -1894,9 +1910,11 @@ instead of duplicating ~35 lines each.
 - New/extended: `qiita_explore/backend/helpers/request_utils.py`
 - `qiita_explore/backend/routes/chat_routes.py`, `qiita_explore/backend/routes/global_chat_routes.py`
 
+**Resolution:** the loop was consolidated in #11 (85adcd26, 2026-09-03) into
+`helpers/chat_turn.py :: stream_chat_turn`, which both stream routes now call with their own
+context builder, tool set and persist callback.
+
 ---
-
-
 
 ## TKT-060: Duplicated PATCH Dispatch Logic (`api_update_chat` / `api_update_global_chat`)
 
@@ -3245,44 +3263,21 @@ exercised routinely.
 
 ---
 
-## TKT-101: Upstream (Classic Qiita): Password Grant Tokens for Unverified Accounts; `/qiita_db/user/<id>/data/` Returns Password Hashes
+## TKT-101: Upstream (Classic Qiita): Issue to Report to the Qiita Maintainers
 
-**Severity:** Upstream — informational for QiitaExplore (it uses neither); possibly serious for classic Qiita, see below
+**Severity:** Upstream — informational for QiitaExplore
 **Status:** Open — to report to the Qiita maintainers
 
 ### Description
 
-Found 2026-10-12 while designing the classic-Qiita login, and checked against a local checkout
-of classic Qiita (`~/Documents/GitHub/qiita`, `2ba8180b`, 2026-02-11). Not verified against the
-deployed qiita.ucsd.edu.
-
-1. **OAuth2 password grant.** `qiita_db/handlers/oauth2.py :: validate_resource_owner`
-   (`:281-321`) calls `qdb.user.User.login` and treats only the exceptions it catches as
-   failure. But `User.login` (`qiita_db/user.py:108`) **returns `False`** for `user_level_id`
-   5 (unverified) — and does so *before* checking the password (`:150-152`). So for an
-   unverified account, the grant issues a token for any well-formed password, provided the
-   `client_id` is one registered for the password grant (`client_secret IS NULL`). The web
-   login handler checks the return value; the grant doesn't.
-2. **Password hashes over the API.** `qiita_db/handlers/user.py :: UserInfoDBHandler.get`
-   (route `/qiita_db/user/(.*)/data/`, `qiita_pet/webserver.py:238`) returns
-   `"password": user.password` — the bcrypt hash — to any caller with a valid OAuth token
-   (`authenticate_oauth` checks only that the token exists).
-
-Together, if both endpoints are reachable, an unverified account could obtain a token and read
-any user's hash. QiitaExplore uses neither endpoint (it reads `qiita.qiita_user` directly, and
-refuses unverified accounts after the password check).
+Found 2026-10-12 while designing the classic-Qiita login. The issue is in classic Qiita, not
+QiitaExplore, and QiitaExplore doesn't use the endpoints involved. Details are kept out of this
+public repository.
 
 ### Plan
 
-- Report both to the classic-Qiita maintainers: `validate_resource_owner` should treat a falsy
-  `User.login` result as failure; `UserInfoDBHandler` should not return the hash (or should be
-  restricted to admin clients).
+- Report it to the classic-Qiita maintainers privately.
 - Nothing to change in QiitaExplore.
-
-### Files
-
-- Upstream: `qiita_db/handlers/oauth2.py`, `qiita_db/user.py`, `qiita_db/handlers/user.py`, `qiita_pet/webserver.py`
-- `docs/02-authentication.md` § "Threat model, stated plainly"
 
 ---
 
@@ -3503,3 +3498,149 @@ and everything QiitaExplore reads from Qiita reflects that copy. Details were sh
 
 - Ask Antonio for read-only access to live Qiita's database, or a replica kept current, and point
   `qiita_config` at it. Nothing in QiitaExplore needs to change for its reads to become live.
+
+---
+
+## TKT-109: Study-Header Memo Caches Misses, Including Transient Errors, for an Hour
+
+**Severity:** Medium
+**Status:** Open
+
+### Description
+
+Found 2026-12-14 during the docs sweep. `helpers/qiita_fetch.py :: _fetch_study_header_cached`
+memoizes `None` for a study it couldn't read, for the full 1 h TTL, per worker. `_qiita_fetch`
+turns a Postgres error into an empty result, so one transient database failure makes a public study
+read as "not found or not public" to pins, reports and the study/workspace tools on that worker for
+up to an hour.
+
+### Plan
+
+- Don't memoize a result that came from an exception path (or memoize misses for seconds, not an
+  hour). Add a unit test: a failing read followed by a good read returns the header.
+
+### Files
+
+- `qiita_explore/backend/helpers/qiita_fetch.py` (`_fetch_study_header_cached`, `_qiita_fetch`)
+
+---
+
+## TKT-110: No-Refresh Gaps in the Chat Sidebar
+
+**Severity:** Low
+**Status:** Open
+
+### Description
+
+Found 2026-12-14. A few sidebar mutations don't patch local state the way the no-refresh rule
+requires (`frontend/js/app_state.js`):
+
+- `removeChatFromProject` never adds the returned chat to `globalChats` (which load only on
+  mount), so the chat disappears from both lists until a reload.
+- `moveGlobalChatToProject` into the currently open project doesn't add the chat to
+  `openProject.chats`.
+- A project chat created on first send (`ensureChatId` → `createProjChatAndSeed`) only seeds
+  `chatCache`; it never reaches `openProject.chats` until the project is reopened.
+- The "Select a chat" placeholder in `app_render.js` can never render (its condition requires
+  `!isChat`, which is false for every project-chat view), so a project view with no chat shows the
+  composer instead.
+
+### Plan
+
+- Patch `globalChats` / `openProject.chats` from each response body; fix or remove the placeholder
+  condition. Verify each path in the browser.
+
+### Files
+
+- `qiita_explore/frontend/js/app_state.js`, `qiita_explore/frontend/js/app_render.js`
+
+---
+
+## TKT-111: Moving a Chat Between Scopes Drops Its Tool Transcript and Compaction State
+
+**Severity:** Low
+**Status:** Open
+
+### Description
+
+Found 2026-12-14. A cross-scope move in `store/chat_move.py` (global to project, or out of a
+project) copies messages without `model_transcript` and doesn't carry `compaction_summary`,
+`compacted_through_id` or `context_usage` to the new chat, so the moved chat loses its replayable
+tool exchanges and starts compaction over. A project-to-project move is a single `UPDATE` and keeps
+both.
+
+### Plan
+
+- Copy `model_transcript` with each message and carry the compaction columns (remapping
+  `compacted_through_id` to the new message ids). Extend the `chat_move` tests.
+
+### Files
+
+- `qiita_explore/backend/store/chat_move.py`, `qiita_explore/backend/tests/` (chat-move tests)
+
+---
+
+## TKT-112: `search_by_sample` Is Outside the Per-Message Search Budget
+
+**Severity:** Low
+**Status:** Open
+
+### Description
+
+Found 2026-12-14. `SEARCH_CALLS_PER_MESSAGE` (5) counts only `search_studies` and
+`search_project_studies` (`helpers/agent.py`). `search_by_sample`, which fans out over up to 200
+studies' sample tables, can be called in every round, and several times per round, so one turn can run 7 or more such
+fan-outs.
+
+### Plan
+
+- Count `search_by_sample` against the budget (or give it its own small budget). Extend
+  `tests/agent/test_search_budget.py`.
+
+### Files
+
+- `qiita_explore/backend/helpers/agent.py`, `qiita_explore/backend/config.py`
+
+---
+
+## TKT-113: An Unset `QIITA_CONFIG_FP` Silently Falls Back to the Test Config
+
+**Severity:** Low
+**Status:** Open
+
+### Description
+
+Found 2026-12-14. When `QIITA_CONFIG_FP` is unset, `qiita_core/configuration_manager.py` catches
+the `KeyError` and loads `support_files/config_test.cfg` (`localhost` / `qiita_test`) instead of
+failing. `start_barnacle.sh` always exports it, so production is unaffected, but running `run.py`
+or a script by hand points at a test database without any error.
+
+### Plan
+
+- Fail loudly (or at least log a warning) when the variable is unset outside tests.
+
+### Files
+
+- `qiita_core/configuration_manager.py`
+
+---
+
+## TKT-114: Split `style.css` (1980 lines, over the 750-line cap)
+
+**Severity:** Low
+**Status:** Open
+
+### Description
+
+Found 2026-12-14. `qiita_explore/frontend/style.css` is 1980 lines, well over the 750-line cap in
+CLAUDE.md. Feature styles already live in their own files (`browse_filters.css`,
+`aggregations.css`, `chat_widgets.css`, …); the rest is still in one sheet.
+
+### Plan
+
+- Move feature sections into their own files alongside the existing ones, keeping the cascade
+  order in `index.html`.
+
+### Files
+
+- `qiita_explore/frontend/style.css`, `qiita_explore/frontend/index.html`

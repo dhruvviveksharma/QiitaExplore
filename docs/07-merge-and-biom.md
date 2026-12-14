@@ -14,6 +14,8 @@ That combination is what this subsystem does. It is deliberately narrow: it does
 
 The whole flow is organized around a **merge workspace** — a named, user-owned container holding up to five studies and the artifact choices made for each. It persists in SQLite, so a workspace survives a page reload and a server restart.
 
+> **The merge UI is currently hidden.** `const SHOW_MERGES = false` (`frontend/js/app_state.js`) is a single switch over every merge entry point: the Merges nav tab, the floating Merge toggle and the per-study merge action (`app_render.js`), the chat study cards' "Merge →" button (`components.js`), the study modal's "Add to merge" row (`study_modal.js :: AddToMergeBar`), and the `#/merges` route, which can't be reached by typing the URL either (`hooks/useUrlSync.js`). The backend routes are still registered. The rest of this chapter describes the flow as it works with the switch on.
+
 > Five is a hard cap, enforced in `backend/store/merge_crud.py :: add_study_to_workspace` via `_MAX_STUDIES`. The sixth `POST` returns 400 with an explicit message rather than silently truncating. The cap exists because merge cost and the sample-ID collision surface both grow with study count, and because five studies already exceeds what the validation UI can present legibly.
 
 ---
@@ -81,7 +83,7 @@ A Qiita study does not have "a BIOM file". It has a **processing tree**: raw seq
 
 The tree matters for a second, less obvious reason. A prep template — the record describing how a set of samples was prepared and sequenced — carries the `data_type` (`16S`, `ITS`, `Metagenomic`, …). But the prep is linked to the *root* of the processing lineage. A BIOM sitting four levels down is not itself linked to a prep in the `preparation_artifact` sense that would give it a data type. **Its data type is only knowable by walking up to an ancestor that has one.**
 
-`backend/helpers/artifact_graph.py :: fetch_artifact_graph` solves this by walking *down* instead. It issues five queries on one connection from the shared pool, builds the node set, then breadth-first-propagates `data_type` from every prep-linked root to all of its descendants:
+`backend/helpers/artifact_graph.py :: fetch_artifact_graph` solves this by walking *down* instead. It issues up to five queries on one connection from the shared pool (fewer when a study has no artifacts, or only roots), builds the node set, then breadth-first-propagates `data_type` from every prep-linked root to all of its descendants:
 
 ```python
 node_dt = {f"a{aid}": dt for aid, dt in art_to_dt.items()}   # prep-linked seeds
@@ -122,7 +124,7 @@ Without propagation, `a1203` and `a1207` carry no data type, and every downstrea
 
 Two further properties of the graph builder:
 
-**It never raises.** `fetch_artifact_graph` wraps `_build` in a bare `try/except`, logs with `logger.exception`, and returns `None`. A study whose graph fails to build renders an empty tree rather than a 500, and the failure is not cached: `study_detail._load` writes only a non-empty graph and treats a cached `[]` as a miss, so the next request retries. The frontend has a matching fallback: `ArtifactOutputsView` in `merge_artifacts.js` falls back to a flat 20-row artifact table when `artifact_graph` is empty or absent.
+**It never raises.** `fetch_artifact_graph` wraps `_build` in `try/except Exception`, logs with `logger.exception`, and returns `None`. A study whose graph fails to build renders an empty tree rather than a 500, and the failure is not cached: `study_detail._load` writes only a non-empty graph and treats a cached `[]` as a miss, so the next request retries. The frontend has a matching fallback: `ArtifactOutputsView` in `merge_artifacts.js` falls back to a flat 20-row artifact table when `artifact_graph` is empty or absent.
 
 **It uses the shared pool, not `TRN`.** It is called from background threads, where the `TRN` singleton would interleave with other requests. Until 2026-11 it opened its own connection per call; see [`01-architecture.md`](01-architecture.md).
 
@@ -137,7 +139,7 @@ This is a real source of confusion, so state it plainly. There are **two** indep
 
 Both are cached in `study_detail_cache`, in different columns (`artifact_graph_json` and `artifacts_json`). The user selects from the first; the backend resolves from the second.
 
-**Public artifacts only (TKT-043, 2026-10-12).** Every verified Qiita user can sign in, and QiitaExplore does not resolve per-user Qiita permissions, so `_get_artifacts` now returns only the flat-list artifacts whose graph node has `visibility == "public"`, and nothing for a study that isn't public (`merge_helpers.py :: public_artifacts`). Validate, the sample browsers and submit all see that filtered list. A chosen artifact that isn't public is therefore treated as absent — which, through the fallback below, means autopick over the public ones.
+**Public artifacts only (TKT-043, 2026-10-12).** Every verified Qiita user can sign in, and QiitaExplore checks a viewer's own Qiita rights only for file access (human reads, below, and raw downloads), so `_get_artifacts` now returns only the flat-list artifacts whose ids are in `qiita_fetch.py :: public_artifact_ids(study_id)`, a live read of Qiita's per-artifact visibility, and nothing for a study that isn't public. It also leaves out the artifacts whose files this viewer may not see because they may hold human reads (`artifact_access.py :: locked_artifact_ids`; see [`02-authentication.md`](02-authentication.md#files-that-may-hold-human-reads-the-one-per-user-check)). Validate, the sample browsers and submit all see that filtered list. A chosen artifact that isn't public is therefore treated as absent — which, through the fallback below, means autopick over the public ones.
 
 > **Consequence worth knowing.** If a BIOM appears in the graph but not in the flat list, an explicit user selection of it is silently discarded. `merge_helpers.py :: _resolve_artifact` and the submit handler both do `chosen = [a for a in artifacts if a["artifact_id"] in chosen_ids]`, and on an empty result fall through to `autopick_artifact(...)` with no warning. The merge then runs on a *different* artifact than the one the user ticked. Not observed in practice — the two lists largely coincide — but the fallback is silent by construction. Tracked as **TKT-044**, together with three related issues in the same area (unconditional `error_message`/`result_path` overwrite, validate and submit disagreeing on `explicit_only`, and the BIOM-read fallback that overstates the overlap preview).
 
@@ -155,7 +157,7 @@ When the user has not made an explicit choice, `backend/helpers/biom_autopick.py
 
 Ties break on `generated_timestamp` in every branch, since the score and the timestamp are compared as a tuple.
 
-The matching is **substring matching over `prep_name + full_path`, lowercased**. That is a heuristic on a filename, not a read of processing parameters — a pipeline that names its output differently will score 0 and fall back to "newest". `autopick_reason` produces the human-readable string shown in the UI ("Deblur + 150 bp (preferred for 16S)") from exactly the same substring checks, so the explanation and the decision cannot drift apart.
+The matching is **substring matching over `prep_name + full_path`, lowercased**. That is a heuristic on a filename, not a read of processing parameters — a pipeline that names its output differently will score 0 and fall back to "newest". `autopick_reason` produces the human-readable string shown in the UI ("Deblur + 150 bp (preferred for 16S)") by repeating the same substring checks. They are a second copy, not shared code (`biom_autopick.py :: autopick_artifact` and `autopick_reason`), so the explanation and the decision agree today but can drift apart if one is edited without the other.
 
 Type filtering happens before autopick, in `merge_helpers.py :: _type_filtered_artifacts`, and it has a deliberate softening: if filtering to the common namespace leaves nothing, it returns the **unfiltered** list rather than nothing. A study with mislabeled or missing data types still yields a candidate instead of blocking the workspace.
 
@@ -305,7 +307,7 @@ Two things to hold onto. **`"not applicable"` is a string, not a null** — a do
 
 ### Where jobs actually run
 
-`_bg_executor` is a `ThreadPoolExecutor(max_workers=4)` created per Gunicorn worker process. With four workers that is 16 background slots in total, but they are **not a shared queue** — a job submitted while serving on worker 2 runs on worker 2's pool and is invisible to the other three.
+`_bg_executor` is a `ThreadPoolExecutor(max_workers=4)` created per Gunicorn worker process (`run.py`). With four workers that is 16 background slots in total, but they are **not a shared queue** — a job submitted while serving on worker 2 runs on worker 2's pool and is invisible to the other three. Nor are they reserved for merges: the same executor runs project study enrichment and sample preloads (`routes/project_routes.py`), so a merge can wait behind those jobs.
 
 The consequence is stated in [`01-architecture.md`](01-architecture.md) and is worth repeating here: **a worker restart mid-job orphans it.** The job row sits at `running` with nothing driving it, no reaper marks it `failed`, and the frontend polls it every three seconds indefinitely. There is no timeout sweep over `merge_jobs` and no startup reconciliation. A job stuck in `running` after a deploy is almost certainly this, and the only recovery is to resubmit.
 
@@ -378,17 +380,19 @@ Two endpoints stream files from disk: `download_artifact_file` and `download_mer
 
 `backend/routes/artifact_routes.py :: _resolve_artifact_file` is the gate for artifact downloads. Its central property is that **the request never supplies a path**. The client sends `study_id`, `artifact_id`, and `filepath_id` — three integers, all coerced by Flask's `int` converter or `type=int`. The function then:
 
-1. Calls `merge_helpers.py :: public_artifacts(study_id)`: nothing unless the study is public; otherwise the artifact nodes of its graph (from `study_detail_cache`, re-fetched live if missing or cached before `visibility` was recorded) whose `visibility` is `public` (TKT-043).
+1. Calls `merge_helpers.py :: public_artifacts(study_id)`: nothing unless the study is public; otherwise the graph nodes of the artifacts that `qiita_fetch.py :: public_artifact_ids` reads **live** as public (TKT-043). The cached graph in `study_detail_cache` supplies only the nodes and their file lists; it is re-fetched if missing, or if cached before `filepaths`/`paths_v` were recorded. A node whose files this viewer may not see (human reads, `artifact_access.py :: locked_artifact_ids`) comes back with its files removed and `files_locked` set.
 2. Finds the node with the matching `artifact_id` there, raising `ValueError` if the artifact is not a public artifact of *this* public study.
-3. Finds the filepath entry with the matching `filepath_id` within that node, raising if absent.
-4. Reads `full_path` from that entry — a value that originated in `qiita.data_directory.mountpoint` joined to `qiita.filepath.filepath`, never from the request.
-5. `os.path.realpath` — collapses `..` and resolves symlinks, so the check applies to the true destination.
-6. `os.path.isfile` — rejects directories and non-existent paths.
-7. Rejects any resolved path under `_FORBIDDEN_ROOTS = ('/etc/', '/proc/', '/sys/', '/dev/', '/root/')`.
+3. Refuses a node with `files_locked` set: "This artifact may contain human reads; its files are limited to the study's owner, shared users and Qiita admins." (`artifact_access.py :: LOCKED_MESSAGE`).
+4. Refuses a raw artifact (`qiita_fetch.py :: RAW_ARTIFACT_TYPES`) unless the study allows public raw downloads (`raw_download_allowed`) or the viewer has rights on the study (`artifact_access.py :: viewer_has_rights`): "Raw data of this study can only be downloaded from Qiita".
+5. Finds the filepath entry with the matching `filepath_id` within that node, raising if absent.
+6. Reads `full_path` from that entry — a value that originated in `qiita.data_directory.mountpoint` joined to `qiita.filepath.filepath`, never from the request.
+7. `os.path.realpath` — collapses `..` and resolves symlinks, so the check applies to the true destination.
+8. `os.path.isfile` — rejects directories and non-existent paths.
+9. Rejects any resolved path under `_FORBIDDEN_ROOTS = ('/etc/', '/proc/', '/sys/', '/dev/', '/root/')`.
 
 Every `ValueError` becomes a **403** with the message, so a caller cannot distinguish "artifact not in study, or not public" from "file missing on disk" by status code alone.
 
-Steps 1–4 are the real defense; steps 5–7 are defense in depth against a malformed database row or a symlink planted in Qiita's storage. Worth being clear about what the forbidden-roots list is and is not: it is a **denylist**, and a denylist is strictly weaker than an allowlist rooted at `QIITA_BASE_DATA_DIR`. It exists because the graph-derived path is already trusted; it catches a plainly wrong value rather than constraining an attacker-controlled one. If path construction ever moves closer to user input, this check must be replaced by an allowlist prefix test, not extended.
+Steps 1–6 are the real defense; steps 7–9 are defense in depth against a malformed database row or a symlink planted in Qiita's storage. Worth being clear about what the forbidden-roots list is and is not: it is a **denylist**, and a denylist is strictly weaker than an allowlist rooted at `QIITA_BASE_DATA_DIR`. It exists because the graph-derived path is already trusted; it catches a plainly wrong value rather than constraining an attacker-controlled one. If path construction ever moves closer to user input, this check must be replaced by an allowlist prefix test, not extended.
 
 ### Merge result downloads
 
@@ -428,4 +432,4 @@ The cache is only ever written, never invalidated or pruned. Its growth is bound
 
 ---
 
-*See also: [`03-data-access-and-caching.md`](03-data-access-and-caching.md) for the study-detail cache and cache-through patterns · [`appendix-a-api-reference.md`](appendix-a-api-reference.md) for the 18 merge and artifact endpoints · [`appendix-b-sqlite-schema.md`](appendix-b-sqlite-schema.md) for `merge_workspaces`, `merge_workspace_studies`, `merge_jobs`, and `biom_sample_cache` · [`11-roadmap.md`](11-roadmap.md) for TKT-015 and TKT-023.*
+*See also: [`03-data-access-and-caching.md`](03-data-access-and-caching.md) for the study-detail cache and cache-through patterns · [`appendix-a-api-reference.md`](appendix-a-api-reference.md) for the 19 merge and artifact endpoints · [`appendix-b-sqlite-schema.md`](appendix-b-sqlite-schema.md) for `merge_workspaces`, `merge_workspace_studies`, `merge_jobs`, and `biom_sample_cache` · [`11-roadmap.md`](11-roadmap.md) for TKT-015 and TKT-023.*

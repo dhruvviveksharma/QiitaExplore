@@ -46,7 +46,7 @@ The buffer-and-split-on-blank-line detail matters: a frame can arrive across two
 | `segment_tool_result` | agentic    | That invocation returned                                 |
 | `token`               | both       | One chunk of assistant text                              |
 | `step_start`          | pin/report/context prep, history compaction (`compaction`), agent loop (`synthesis`, `context_fit`), `llm_retry` (`retry`) | A named phase began (`build_context`, `load_samples`, `synthesis`, …) |
-| `step_done`           | pin/report/context prep, `compaction`, `context_fit`, `llm_retry` | That phase finished (`synthesis` has no `step_done`; `done` closes it) |
+| `step_done`           | pin/report/context prep, `compaction`, `context_fit`, `llm_retry` | That phase finished (`synthesis` and the pin flow's `llm_generate` have no `step_done`; `done` closes them) |
 | `context_usage`       | agentic    | What the last LLM request held, by part — the composer's context bar |
 | `ui`                  | both       | A structured render payload replaces the text body       |
 | `done`                | both       | Turn complete; carries title and pinned studies          |
@@ -80,6 +80,7 @@ The frontend mirrors this: both `sendMessage` call sites wire `onTokenAgent`, `o
 
 **Rejected with a 400 before the stream opens** when any of these holds:
 - `force_tool` is not an object;
+- its JSON is over 2,048 bytes (`helpers/request_utils.py :: _FORCE_TOOL_MAX_BYTES`);
 - its name isn't one of the chat's study tools (`resolve_study` is excluded; the server runs it itself);
 - its args use keys outside that tool's own schema;
 - `text` is over 500 characters;
@@ -98,7 +99,7 @@ An assistant message is not a string. It is an ordered list of **segments**, eac
 { type: 'text', content: '...', done: false }
 
 // tool segment
-{ type: 'tool', name: 'tool_search_studies_a3f91c', label: 'Searching…',
+{ type: 'tool', name: 'tool_search_studies_call_a3f91c', label: 'Searching…',
   args: {...}, done: false,
   result: null }   // → { label, detail, ui_payload } when it completes
 ```
@@ -107,7 +108,7 @@ This is what produces the interleaved rendering: prose, then a tool card, then m
 
 `AgentMessageBubble` (`agent_timeline.js`) splits the array at the last tool segment. Everything up to and including it goes on a timeline: a "Working · Ns" header, then one node per step and tool call, joined by a rail. The text after it is the answer. When the turn finishes, the timeline folds behind "Worked for Ns" unless one of its widgets is waiting on the user (`study_choice`, `aggregation_proposal`).
 
-`name` is not the tool's name. It is a synthetic identifier, `f"tool_{name}_{call_id[:6]}"` — the tool name plus a slice of the provider's call id. **The call-id suffix makes it unique per invocation**, and a later section explains why that uniqueness is load-bearing.
+`name` is not the tool's name. It is a synthetic identifier, `f"tool_{name}_{call_id}"` (`helpers/agent.py :: _execute_tool_call`) — the tool name plus the provider's full call id (a forced slash-command call uses a synthesized `force_…` id). **The call-id suffix makes it unique per invocation**, and a later section explains why that uniqueness is load-bearing.
 
 ### The tri-state
 
@@ -152,7 +153,7 @@ m.segments !== null || m.ui?.kind === 'agent_segments'      // which branch
 segments={m.segments ?? m.ui?.segments ?? []}               // which data
 ```
 
-That fallback is the entire reason a reloaded conversation looks identical to a live one.
+That fallback is the entire reason a reloaded conversation looks like a live one. The exception is step nodes (context prep, compaction, retry, synthesis): the live timeline draws them from `m.steps`, but they are never added to the segment array, so they vanish on reload (TKT-079).
 
 ### How segments are built
 
@@ -183,7 +184,7 @@ The segment array is constructed **twice, independently, in two languages**:
 flowchart TB
     SA["stream_agent<br/>yields typed dicts"]
 
-    subgraph SRV["Server — global_chat_routes.py"]
+    subgraph SRV["Server — helpers/chat_turn.py (both scopes)"]
         direction TB
         S1["segments_list = []"]
         S2["on segment_tool_call:<br/>close trailing text, append tool segment"]
@@ -198,7 +199,7 @@ flowchart TB
         C1["onAgentStart: segments = []"]
         C2["onSegmentToolCall:<br/>close trailing text, push tool segment"]
         C3["onSegmentToolResult:<br/>.map() completes EVERY not-done match"]
-        C4["applyStreamDone:<br/>m.ui = {kind:'agent_segments', segments}"]
+        C4["applyStreamDone → _finalizeStreamedMessage:<br/>m.ui = {kind:'agent_segments', segments, elapsed_s}"]
         C1 --> C2 --> C3 --> C4
     end
 
@@ -225,12 +226,15 @@ Verified field by field while writing this document. Both produce:
 {"kind": "agent_segments",
  "segments": [
    {"type": "text", "content": "...", "done": true},
-   {"type": "tool", "name": "tool_search_studies_a3f91c", "label": "...",
+   {"type": "tool", "name": "tool_search_studies_call_a3f91c", "label": "...",
     "args": {...}, "done": true,
-    "result": {"label": "...", "detail": "...", "ui_payload": {...}}}]}
+    "result": {"label": "...", "detail": "...", "ui_payload": {...}}}],
+ "elapsed_s": 12}
 ```
 
-Same keys, same nesting, same types — including `args`, which is easy to omit on the persistence side and would silently disable the tool card's argument panel after reload.
+Same keys, same nesting, same types — including `args`, which is easy to omit on the persistence side and would silently disable the tool card's argument panel after reload. `elapsed_s` is the one value each side measures for itself: the server from the start of the turn (`chat_turn.py :: _segments_payload`), the client from `m.startedAt`. A reloaded "Worked for Ns" can therefore differ from the live one by a few seconds.
+
+What the two do not share is step nodes. The live timeline shows them (from `m.steps`), but neither side puts them in the segment array, so they are missing after reload (TKT-079).
 
 ### One latent asymmetry
 
@@ -264,10 +268,10 @@ With two not-done segments sharing a `name`, the server would complete one and t
 
 A checklist, because the compiler cannot help here:
 
-1. `backend/routes/global_chat_routes.py` — the `segments_list` assembly and the persisted `ui_payload`.
+1. `backend/helpers/chat_turn.py :: stream_chat_turn` — the `segments_list` assembly and the persisted `ui_payload`, shared by both chat routes.
 2. `frontend/js/app_state.js :: onSegmentToolCall`, `onSegmentToolResult`, `onTokenAgent`.
 3. `frontend/js/app_state.js :: applyStreamDone` — the freeze into `m.ui`.
-4. `frontend/js/app_state.js :: hydrateChatCache` — the `ui_payload` → `ui` rename.
+4. `frontend/js/app_state.js :: hydrateChatCache` — the `ui_payload` → `ui` copy.
 5. `frontend/js/agent_timeline.js :: AgentMessageBubble` and `frontend/js/components.js :: ToolCallCard` — the consumers. `elapsed_s` (the turn's "Worked for Ns") is the one non-segment field. The backend measures it in `helpers/chat_turn.py`, and the live freeze in `_finalizeStreamedMessage` computes its own from `m.startedAt`.
 
 Then verify by having a real agentic conversation **and reloading the page**, comparing before and after. Nothing else catches this.
@@ -280,23 +284,31 @@ Then verify by having a real agentic conversation **and reloading the page**, co
 
 ## Persistence and hydration
 
-On `done`, the server persists the assistant message with `ui_payload` set to the segments object. The frontend independently freezes its own copy:
+An agent turn is saved in two writes, so neither Stop nor an error can lose the user's message (`helpers/chat_turn.py :: stream_chat_turn`):
+- **The user row first.** `append_user_message` saves it before the context is built or the LLM runs.
+- **The assistant row on success.** Just before `done`, `append_assistant_message` saves it with `ui_payload` set to the segments object (and the tool exchange as `model_transcript`).
+- **A partial assistant row on Stop or error.** Stop closes the connection, which raises `GeneratorExit` inside the generator. That handler and the error handler both save whatever text and segments had arrived, if any had.
+
+`/pin` and `/report` turns don't split: the route's `persist` callback writes the user/assistant pair only once they finish, so a Stop or error during one saves nothing.
+
+The frontend independently freezes its own copy (`app_state.js :: _finalizeStreamedMessage`, called by `applyStreamDone`):
 
 ```js
 const frozen = (m.segments || []).map(s => s.type === 'text' ? {...s, done: true} : s);
 next.segments = frozen;
-next.ui = { kind: 'agent_segments', segments: frozen };
+next.ui = { kind: 'agent_segments', segments: frozen,
+            elapsed_s: Math.round((Date.now() - m.startedAt) / 1000) };
 ```
 
 Marking every text segment `done` kills the streaming cursor; copying into `m.ui` produces the shape hydration will later supply.
 
-On reload, `hydrateChatCache` renames each message's `ui_payload` to `ui` and **sets** `segments: null` — so hydrated messages take the `m.ui.segments` fallback path described above. It is a no-op if the chat is already cached, so history is fetched once per chat per session.
+On reload, `hydrateChatCache` copies each message's `ui_payload` into `ui` (leaving `ui_payload` in place) and **sets** `segments: null` — so hydrated messages take the `m.ui.segments` fallback path described above. It is a no-op if the chat is already cached, so history is fetched once per chat per session.
 
-`done` also carries the chat title and the authoritative pinned-study list, which are reconciled into local state without a refetch. When `pinned_studies` is absent, existing pins are left untouched rather than cleared — the distinction between "no pins" and "not reported" is preserved.
+`done` also carries the chat title and the authoritative pinned-study list, which are reconciled into local state without a refetch. The server sends the list as `pinned_studies` (ids) and `pinned_study_meta`, but only for `/pin` turns and agent turns that produced segments. The client keys on `pinned_study_meta`: when it is absent, existing pins are left untouched rather than cleared — the distinction between "no pins" and "not reported" is preserved.
 
 The title itself starts as a fast, deterministic truncation of the first message; a background thread (`helpers/chat_title.py`) generates a real title from it during that same turn, and `helpers/chat_turn.py` joins that thread — for at most 5s — right before building the `done` payload, so the LLM title can ride along on the same frame instead of requiring a second round trip. If the join times out, `done` reports the provisional truncation instead, and the LLM title (if it lands afterward) surfaces only on the next reload or chat-list fetch.
 
-Two other `ui.kind` values round-trip through the same mechanism: `samples_report` (a study report bubble) and `systems_status`.
+One other `ui.kind` value round-trips through the same mechanism: `samples_report` (a study report bubble). `systems_status` does not: the browser builds it from `GET /systems` when you type `/systems`, and it is never persisted, so it is gone after a reload.
 
 ---
 
@@ -345,9 +357,9 @@ A chat can outgrow its model's context window three ways, and each has its own a
 
 ## Cancellation
 
-`abortRef` holds the in-flight stream's `AbortController`. It is aborted at the top of every send — so a new message cancels the previous stream — and on unmount. `parseSSE` checks the signal each loop iteration and stops reading. `AbortError` is filtered out of error reporting, since a deliberate cancel is not a failure.
+`abortRef` holds the in-flight stream's `AbortController`. The composer's Stop button (`stopGenerating`) aborts it, and so does unmount. `sendMessage` also aborts any previous controller at the top, but its `sending` guard means a second message can't be sent while a stream is running. `parseSSE` checks the signal each loop iteration and stops reading. `AbortError` is filtered out of error reporting, since a deliberate cancel is not a failure.
 
-> **Known defect.** Aborting leaves the cancelled message stuck. The stream ends without a `done` event, so `applyStreamDone` never runs and the message keeps `isStreaming: true` — rendering a spinner indefinitely, until the page is reloaded and the message is re-hydrated from the server. The fix is to finalize the message in the abort path rather than only on `done`.
+The stream ends without a `done` event, so the abort path finalizes the message itself: the `AbortError` catch in `sendMessage` runs `patchLast(chatId, _finalizeStreamedMessage)`, which clears `isStreaming` and freezes whatever segments had arrived. On the server, the closed connection saves the partial turn (see [Persistence and hydration](#persistence-and-hydration)).
 
 ---
 

@@ -28,11 +28,11 @@ flowchart LR
 
     PG[("classic Qiita<br/>PostgreSQL")]
 
-    QE -.->|"identity — used until 2026-10-12"| CP
+    QE -->|"identity — the qiita-miint login (whoami), live"| CP
     QE -.->|"❌ no list-studies endpoint"| CP
     QE -.->|"❌ no per-user access resolution"| CP
     QE -.->|"future — bulk reads"| DP
-    QE ==>|"everything today, logins included"| PG
+    QE ==>|"all data today, and the classic login"| PG
 
     style PG stroke-dasharray: 5 5
     linkStyle 1 stroke:#c0392b,stroke-width:2px
@@ -45,12 +45,11 @@ Both dashed red edges are blocked on capabilities the platform does not currentl
 
 ## TKT-007 — migrate off the vendored database layer
 
-**Scope is smaller than it looks.** `qiita_db.sql_connection.TRN` has exactly **two** live call sites:
+**Scope is smaller than it looks.** `qiita_db.sql_connection.TRN` has exactly **one** live call site:
 
-- `backend/routes/study_routes.py` — the single-sample metadata fetch
 - `backend/helpers/sample_search.py :: _get_candidate_ids` — the candidate-study lookup
 
-Every other mention of `TRN` in the backend is a docstring explaining why that module avoids it. Both remaining sites are straightforward to move onto `pooled_fetchall`, which would remove the thread-safety hazard described in [`03-data-access-and-caching.md`](03-data-access-and-caching.md) immediately — independent of any platform migration.
+`routes/study_routes.py` stopped using it on 2026-10-09. Every other mention of `TRN` in the backend is a docstring explaining why that module avoids it. The remaining site is straightforward to move onto `pooled_fetchall`, which would remove the thread-safety hazard described in [`03-data-access-and-caching.md`](03-data-access-and-caching.md) immediately — independent of any platform migration.
 
 Note that `qiita_core.qiita_settings.qiita_config` is still needed after that, since it supplies PostgreSQL credentials from `QIITA_CONFIG_FP`. Fully deleting the vendored packages requires replacing data access as well, which is what the blockers below govern.
 
@@ -122,7 +121,7 @@ No recommendation here — this needs an upstream conversation, not a local deci
 
 ### TKT-010 — BIOM ingestion and diversity
 
-`compute_diversity` is a hard stub that is **live in the tool schema**, so the model calls it and receives an apology. The immediate, near-zero-cost improvement is to **remove it from the schema until it is implemented**.
+There is no diversity tool today. The `compute_diversity` stub, which always answered with an apology, was removed from the tool schema on 2026-07-15 (see the TKT-010 note), so this is a from-scratch build.
 
 A real implementation needs decisions that have not been made: where BIOM tables are ingested and held (the merge pipeline already reads them — see [`07-merge-and-biom.md`](07-merge-and-biom.md)); a rarefaction policy, since alpha diversity is not comparable across uneven sampling depth; which metrics (Shannon, Simpson, Faith's PD, and any phylogenetic metric needs a tree); and where results are cached — plausibly permanently, keyed on artifact id, since artifacts are immutable.
 
@@ -144,13 +143,13 @@ Requires new SSE events, so read the dual-authoring warning in [`06-streaming-an
 
 ### TKT-020 — production JavaScript precompile
 
-Every page load transpiles ~4,300 lines of JSX in the browser via Babel standalone. Precompiling for production would cut first paint substantially while keeping the zero-build development workflow. See [`08-frontend.md`](08-frontend.md).
+Every page load transpiles about 8,400 lines of JSX (39 `text/babel` scripts, 8,442 lines on 2026-12-14) in the browser via Babel standalone. Precompiling for production would cut first paint substantially while keeping the zero-build development workflow. See [`08-frontend.md`](08-frontend.md).
 
 ---
 
 ## LLM-authored SQL — unshipped
 
-**This does not exist today.** The shipped system has the model fill typed tool arguments while Python composes parameterized SQL ([`05-agent.md`](05-agent.md)). This section describes what letting the model emit SQL would require, and why it is not obviously a good idea.
+**This does not exist today.** The shipped system has the model fill typed tool arguments while Python composes the SQL ([`05-agent.md`](05-agent.md)); search values reach PostgreSQL as bound parameters, and the model never writes SQL. This section describes what letting the model emit SQL would require, and why it is not obviously a good idea.
 
 **The motivation is real.** The fixed tool set cannot express aggregation, grouping, or arbitrary joins. *"What is the average sample count per data type?"* and *"which PIs publish across the most body sites?"* are reasonable questions with no path to an answer.
 
@@ -165,7 +164,7 @@ Every page load transpiles ~4,300 lines of JSX in the browser via Babel standalo
 | A parser-level validator | Reject anything that is not a single `SELECT`: no CTEs writing data, no `;`, no function calls that touch the filesystem. Validate the parse tree, not the string. |
 | Result caps and cost estimation | `EXPLAIN` before executing; refuse plans above a cost ceiling. |
 
-**The honest assessment.** Injection is not the primary risk — a read-only role with a table allowlist bounds the blast radius well. The real risks are *resource exhaustion* (a plausible-looking cross join against a table with millions of sample rows) and *silent wrongness* (a query that returns confidently incorrect numbers because the model misunderstood the schema, with nothing to catch it). The current design has neither failure mode, and that is worth a great deal.
+**The honest assessment.** For model-written SQL, the controls above — a read-only role, a table allowlist, a validator — are what bound what a query can touch. Beyond that, the risks are *resource exhaustion* (a plausible-looking cross join against a table with millions of sample rows) and *silent wrongness* (a query that returns confidently incorrect numbers because the model misunderstood the schema, with nothing to catch it). In the current design the model never writes a query, so neither failure can come from SQL it authored, and that is worth a great deal.
 
 A middle path is more attractive than either extreme: **extend the tool schema with parameterized aggregate tools** — "count studies grouped by data type", "distribution of sample counts" — keeping SQL generation in Python while widening what can be asked. That captures most of the motivating value with none of the new risk surface.
 
@@ -180,33 +179,39 @@ Documented where it lives, indexed here.
 | **TKT-023** | Merge | Autopick ignores deprecation, human-filtering, and primer compatibility — V3 and V4 16S preps can merge into a **biologically meaningless** table | [`07`](07-merge-and-biom.md) |
 | **TKT-015** | Merge | Executor shells to a local `conda run`; **fails on remote deploy** | [`07`](07-merge-and-biom.md) |
 | **TKT-024** | Search | `/api/search` latency 86 ms – 13.5 s; leading-wildcard `ILIKE`, no supporting index | [`04`](04-search.md) |
-| **TKT-005** | Chat | History hard-windowed to 10 messages regardless of model context size | [`03`](03-data-access-and-caching.md) |
+| **TKT-005** | Chat | Open, likely addressed: web chat now replays stored turns and has the model compact older ones when the history outgrows the budget (`helpers/chat_history.py :: prepare_history`, `HISTORY_KEEP_VERBATIM_TOKENS`); the fixed 10-message window survives only where turns aren't replayed (`helpers/llm_helpers.py :: _normalize_messages` — a project chat's blocking first message, the pin acknowledgement, the agent harness). Needs re-validation | [`03`](03-data-access-and-caching.md) |
 | **TKT-002** | Store | Bare `except: pass` around migrations and cache reads hides real failures | [`03`](03-data-access-and-caching.md) |
 | **TKT-032** | Agent | OpenAI and Anthropic paths duplicate the loop; a fix to one can miss the other | [`05`](05-agent.md) |
 | **TKT-041** | Tests | `fresh_db` does not isolate route-level tests from the real local database | [`10`](10-testing.md) |
-| **TKT-036/037/038/039** | Both | `components.js`, `app_state.js`, `app_render.js`, `agent_tools.py` over the 500-line cap | [`08`](08-frontend.md) |
+| **TKT-036/037/038** | Frontend | `app_state.js` (1,052 lines), `app_render.js` (862) and `components.js` (813) over the 750-line cap. TKT-039 (`agent_tools.py`, now 439) is closed | [`08`](08-frontend.md) |
+| **TKT-114** | Frontend | `style.css` is 1,980 lines, over the same cap | [`08`](08-frontend.md) |
+| **TKT-109** | Data access | The study-header memo caches a miss — a transient Postgres error included — for its full hour, per worker, so a public study can read as "not found or not public" to pins, reports and the study tools until it expires | [`03`](03-data-access-and-caching.md) |
+| **TKT-110** | Frontend | No-refresh gaps in the chat sidebar: a chat removed from a project, moved into the open project, or created on first send doesn't appear in the right list until a reload | [`08`](08-frontend.md) |
+| **TKT-111** | Store | Moving a chat between scopes drops its `model_transcript` and compaction state, so it loses its replayable tool exchanges and starts compaction over | [`appendix-a`](appendix-a-api-reference.md) |
+| **TKT-112** | Agent | `search_by_sample` is outside the per-message search budget, so one turn can run a sample-metadata fan-out every round | [`05`](05-agent.md) |
+| **TKT-113** | Ops | An unset `QIITA_CONFIG_FP` silently falls back to Qiita's test config (`localhost` / `qiita_test`) instead of failing; `start_barnacle.sh` always sets it, so only hand-run scripts are affected | [`09`](09-operations.md) |
 
 Ticket bodies live in [`TICKETS/tickets.md`](../TICKETS/tickets.md); this table is an index, not a substitute.
 
 ### Found while writing these documents
 
-None of these were previously ticketed. The four most serious were filed as **TKT-042 – TKT-045**; the remainder are documented in place and still need tickets.
+None of these were previously ticketed. The four most serious were filed as **TKT-042 – TKT-045**; the remainder are documented in place, and the ticket column shows any that have a ticket now.
 
 | Finding | Ticket | Severity | Chapter |
 |---|---|---|---|
 | ~~`/api/settings` is **global, not per-user** — any user overwrites everyone's Anthropic API key~~ Fixed 2026-10-12: `POST` removed; per-user keys are TKT-102 | **TKT-042** | **High** | [`02`](02-authentication.md) |
-| ~~Artifact download performs **no study-level authorization**~~ Fixed 2026-10-12: artifact and merge-workspace routes serve only public artifacts of public studies | **TKT-043** | **High** | [`02`](02-authentication.md) |
+| ~~Artifact download performs **no study-level authorization**~~ Partly resolved 2026-10-12: artifact and merge-workspace routes serve only public artifacts of public studies. Still open: the download's path check is a blocklist rather than an allowlist, and a missing file answers 403 instead of 404 | **TKT-043** | **High** | [`02`](02-authentication.md) |
 | Merge silently falls back to autopick when an explicitly chosen artifact is absent from the prep-joined list — **merges a different artifact than the one selected** | **TKT-044** | **High** | [`07`](07-merge-and-biom.md) |
 | `.env.bak.*` files accumulate on the deployment host containing the LLM key (and, in older backups, the now-unused PAT encryption key) in plaintext | **TKT-045** | **High** | [`09`](09-operations.md) |
 | No test guards the dual-authored segment contract | — | Medium | [`06`](06-streaming-and-chat.md), [`10`](10-testing.md) |
 | `study_detail_cache.cached_at` is per-row while payload columns COALESCE — one fresh column resets the TTL for all nine | — | Medium | [`03`](03-data-access-and-caching.md) |
-| Aborting a stream leaves the message spinning until reload | — | Medium | [`06`](06-streaming-and-chat.md) |
-| ~~e2e tier and `run_tests.sh` preflight both hit protected endpoints unauthenticated~~ Fixed: both probe `/api/auth/me`, and the e2e tier logs in once | — | Medium | [`10`](10-testing.md) |
-| SQLite opened with no `busy_timeout` — `database is locked` surfaces as a 500 under write contention | — | Medium | [`09`](09-operations.md) |
+| ~~Aborting a stream leaves the message spinning until reload~~ Fixed: Stop aborts the request, the client finalizes the message, and the server saves the partial turn (`helpers/chat_turn.py :: stream_chat_turn`) | — | Medium | [`06`](06-streaming-and-chat.md) |
+| e2e tier, `run_tests.sh` preflight and benchmarks hit protected endpoints unauthenticated. The e2e tier and the preflight are fixed (both probe `/api/auth/me`, and the e2e tier logs in once); the four benchmark scripts still send no session | **TKT-046** | Medium | [`10`](10-testing.md) |
+| ~~SQLite opened with no `busy_timeout` — `database is locked` surfaces as a 500 under write contention~~ Fixed: `store/db.py :: _conn` waits up to 30 s for a lock (`timeout` and `PRAGMA busy_timeout`) | — | Medium | [`09`](09-operations.md) |
 | `purge_expired_sessions()` was **never called** — now runs on every login (2026-10-12), so rows are only purged when someone logs in | TKT-056 | Low | [`02`](02-authentication.md) |
 | QiitaExplore's Postgres role reads **every bcrypt hash** in `qiita.qiita_user` to check logins; ask Qiita's DB admins for a `SECURITY DEFINER` verify function | **TKT-100** | Medium | [`02`](02-authentication.md#threat-model-stated-plainly) |
 | Cache TTL check **fails open** on an unparseable timestamp; the auth path fails closed | — | Low | [`03`](03-data-access-and-caching.md) |
-| `reasoning` tokens are generated and **silently dropped** on the web path | — | Low | [`05`](05-agent.md), [`06`](06-streaming-and-chat.md) |
+| `reasoning` tokens are generated and **silently dropped** on the web path | TKT-076 | Low | [`05`](05-agent.md), [`06`](06-streaming-and-chat.md) |
 | `get_study_report`'s auto-pin swallows cap rejection — the study is silently not pinned | — | Low | [`05`](05-agent.md) |
 | Pin/unpin cap enforcement is **non-atomic** — concurrent requests can exceed the cap | — | Low | [`appendix-b`](appendix-b-sqlite-schema.md) |
 | Merge result tarballs in `MERGE_RESULTS_DIR` are **never cleaned up** | — | Low | [`09`](09-operations.md) |
@@ -217,11 +222,11 @@ None of these were previously ticketed. The four most serious were filed as **TK
 
 Ordered by value per unit of effort, not by ticket number.
 
-1. **The remaining access-control defect** — TKT-045 (plaintext key backups). TKT-042 and TKT-043 were fixed with the classic-Qiita login (2026-10-12), which opened QiitaExplore to every verified Qiita user. Remove any `.env.bak.*` files on the barnacle host first, since exposure continues until they are gone; then TKT-100 (the hash-reading role) is an upstream ask worth starting early.
-2. **Remove `compute_diversity` from the live schema.** One line; stops wasting agent iterations today.
+1. **The remaining access-control defect** — TKT-045 (plaintext key backups). TKT-042 was fixed and TKT-043's access rule shipped with the classic-Qiita login (2026-10-12), which opened QiitaExplore to every verified Qiita user; TKT-043's path allowlist and 404 status are still open. Remove any `.env.bak.*` files on the barnacle host first, since exposure continues until they are gone; then TKT-100 (the hash-reading role) is an upstream ask worth starting early.
+2. ~~**Remove `compute_diversity` from the live schema.**~~ Done 2026-07-15 (TKT-010 note).
 3. **The segment-contract parity test.** The contract is correct *now*; a test is what keeps it correct.
 4. **TKT-023's compatibility checks.** Scientifically the most consequential item on this list — a silently wrong merge is worse than a failed one.
-5. **Move the two `TRN` call sites onto `pooled_fetchall`.** Removes a thread-safety hazard independently of the platform migration.
+5. **Move the last `TRN` call site (`helpers/sample_search.py :: _get_candidate_ids`) onto `pooled_fetchall`.** Removes a thread-safety hazard independently of the platform migration.
 6. **Request `pg_trgm` indexes from whoever owns classic Qiita's database.** The largest available latency win, but **not a change this codebase can make** — QiitaExplore's access is read-only. TKT-024's cited precedent (`patches/93.sql`) is not in this repository. Treat it as an upstream ask, not a task. See [`04-search.md`](04-search.md).
 7. **Open the upstream conversation** about a list-studies endpoint and per-user access resolution. Long lead time; start it before it is on the critical path.
 

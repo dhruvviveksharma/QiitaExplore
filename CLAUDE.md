@@ -8,7 +8,7 @@ Dhruv (dhruvviveksharma@gmail.com)
 ## Projects
 | Name | What |
 |------|------|
-| **qiita-web** | Local Qiita microbiome data analysis frontend. Studies stored in `test_data_studies/studies/{id}/` with sample_template, prep_template, and otu_table.biom |
+| **qiita-web** | Local Qiita microbiome data analysis frontend. Reads studies, preps, artifacts and sample metadata from classic Qiita's PostgreSQL, read-only |
 
 ## Import Workflow
 Each study directory needs:
@@ -30,8 +30,8 @@ Whenever we are interacting with the chatbot, I must see status of what function
 | Backend    | Gunicorn (`start_barnacle.sh`); port auto: master→5001, else→5002 | `qiita_explore/start_barnacle.sh` → `qiita_explore/backend/run.py` (`run:app`) |
 | Frontend   | React (Babel standalone, no build step)  | `qiita_explore/frontend/js/` |
 | Local DB   | SQLite under `/ddn_scratch/.../QiitaExploreDB/{deployment\|dev}/` | set by `detect_env.sh` via `QIITA_EXPERIMENT_DB_PATH` |
-| Qiita DB   | PostgreSQL (read-only via `TRN`)         | `qiita_db.sql_connection` |
-| LLM        | minimax-m2 / deepseek-v4-flash / glm-5 via NRP-Nautilus, plus Anthropic Claude (OpenAI-compat) | `qiita_explore/backend/helpers/llm_helpers.py` |
+| Qiita DB   | PostgreSQL (read-only; pooled psycopg2, one legacy `TRN` call) | `qiita_explore/backend/helpers/pg_pool.py`, `qiita_db.sql_connection` |
+| LLM        | minimax-m2 (default) / qwen3-small / deepseek-v4-flash / glm-5 via NRP-Nautilus (OpenAI-compatible client), plus claude-haiku-4-5 / claude-sonnet-4-6 / claude-opus-4-8 via the native `anthropic` SDK | `qiita_explore/backend/config.py` (roster, `get_client`), `qiita_explore/backend/helpers/llm_helpers.py` |
 
 **Backend runtime:** We do not run `python run.py` or Flask’s dev server. Start and test the API only with `bash qiita_explore/start_barnacle.sh` (Gunicorn, 4 workers, 2 threads, `gthread`).
 

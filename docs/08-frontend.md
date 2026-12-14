@@ -1,6 +1,6 @@
 # 08 — Frontend
 
-*How a browser turns fourteen unbundled script tags into an application, why one hook holds all the state, and the two things this design cannot do.*
+*How a browser turns thirty-nine unbundled script tags into an application, why one hook holds all the state, and the two things this design cannot do.*
 
 Prerequisites: [`06-streaming-and-chat.md`](06-streaming-and-chat.md) — the SSE event protocol and the segment model. This chapter deliberately does not re-derive them.
 
@@ -13,26 +13,24 @@ There is no bundler, no `package.json`, no `node_modules`, and no compile artifa
 ```html
 <script crossorigin="anonymous" src="https://unpkg.com/@babel/standalone@7.23.10/babel.min.js"
         integrity="sha384-…"></script>
-<script type="text/babel" src="js/utils.js?v=5"></script>
-<script type="text/babel" src="js/icons.js?v=1"></script>
-<!-- … twelve more … -->
+<script type="text/babel" src="js/utils.js?v=15"></script>
+<script type="text/babel" src="js/icons.js?v=5"></script>
+<!-- … thirty-seven more … -->
 ```
 
-**Pinned, with SRI, under a CSP** (since 2026-10-12, because this page takes Qiita passwords). Each CDN script is an exact version — React and ReactDOM 18.3.1, marked 15.0.12, DOMPurify 3.2.4, `@babel/standalone` 7.23.10 — with an `integrity="sha384-…"` hash and `crossorigin="anonymous"`, so a CDN file that changes fails to load instead of running. A `Content-Security-Policy` meta tag limits the page to `script-src 'self' https://unpkg.com https://cdn.jsdelivr.net 'unsafe-eval' 'unsafe-inline'`, `connect-src 'self' http://127.0.0.1:* http://localhost:*` (loopback only for local dev against a tunneled backend), Google Fonts for styles and fonts, `img-src 'self' data:`, `object-src 'none'`, `base-uri 'self'`, `form-action 'self'`. The pinned, SRI-checked scripts are the main protection; the CSP is defense in depth. Babel standalone needs `'unsafe-eval'` and inline scripts, so the CSP does not stop injected script, and while `connect-src` keeps `fetch`/XHR on the page's own origin, injected script could still leave by navigation. `frame-ancestors` is ignored in a meta CSP; the proxy has to send it as a header ([`../DEPLOYING.md`](../DEPLOYING.md)). **Bumping a CDN version means recomputing its `integrity` hash**, and adding a new external host means editing the CSP.
+**Pinned, with SRI, under a CSP** (since 2026-10-12, because this page takes Qiita passwords). Each CDN script is an exact version — React and ReactDOM 18.3.1, marked 15.0.12, DOMPurify 3.2.4, `@babel/standalone` 7.23.10 — with an `integrity="sha384-…"` hash and `crossorigin="anonymous"`, so a CDN file that changes fails to load instead of running. A `Content-Security-Policy` meta tag limits the page to `default-src 'self'`, `script-src 'self' https://unpkg.com https://cdn.jsdelivr.net 'unsafe-eval' 'unsafe-inline'`, `connect-src 'self' http://127.0.0.1:* http://localhost:*` (loopback only for local dev against a tunneled backend), `style-src 'self' 'unsafe-inline' https://fonts.googleapis.com` and `font-src https://fonts.gstatic.com` (Google Fonts), `img-src 'self' data:`, `object-src 'none'`, `base-uri 'self'`, `form-action 'self'`. The pinned, SRI-checked scripts are the main protection; the CSP is defense in depth. Babel standalone needs `'unsafe-eval'` and inline scripts, so the CSP does not stop injected script, and while `connect-src` keeps `fetch`/XHR on the page's own origin, injected script could still leave by navigation. `frame-ancestors` is ignored in a meta CSP; the proxy has to send it as a header ([`../DEPLOYING.md`](../DEPLOYING.md)). **Bumping a CDN version means recomputing its `integrity` hash**, and adding a new external host means editing the CSP.
 
 There are no ES modules. No file has an `import` or an `export`. Every function, every constant, and every component lands in one shared global lexical scope, and each file reaches the previous file's definitions by name.
 
 **What this buys.** QiitaExplore is a research console for a small group, served as static files by nginx (production) or a Live Server extension (development). Editing `app_render.js` and hitting reload is the entire iteration loop. There is no watch process to keep alive, no dependency tree to resolve, no lockfile to reconcile, and nothing to install before a new person can change the UI. For a tool with this deployment story, that is a real reduction in operational surface.
 
-**What it costs.** Around 6,000 lines of JSX are parsed and transpiled client-side on every cold load, before the first paint. There is no type checking, no linting, no tree shaking, and no minification — the browser downloads the source as written, comments included. A syntax error in any one file surfaces as a runtime console error at load time rather than at edit time, and because the files share a global scope, that error can leave later files' globals undefined in ways that look like unrelated component crashes.
+**What it costs.** About 8,400 lines of JSX (the 39 files under `js/`, `js/hooks/` included) are parsed and transpiled client-side on every cold load, before the first paint. There is no type checking, no linting, no tree shaking, and no minification — the browser downloads the source as written, comments included. A syntax error in any one file surfaces as a runtime console error at load time rather than at edit time, and because the files share a global scope, that error can leave later files' globals undefined in ways that look like unrelated component crashes.
 
 **The exit.** TKT-020 proposes an *optional* production precompile: a `build.sh` running `@babel/cli` over `frontend/js/` into a single hashed bundle, selected by a separate `index.prod.html`, with the no-build development path left exactly as it is. It is explicitly additive. Nobody has to install anything to keep working the way they work today. See [`11-roadmap.md`](11-roadmap.md).
 
 ### The API base, and why `127.0.0.1`
 
-**Current state on this branch (not yet the design below):** `frontend/js/utils.js` and `frontend/index.html` still hardcode the absolute dev URL `http://127.0.0.1:5002/api` as the committed default, each with its own `// TODO: revert to port 5001 before committing to master`. This is a known, deliberate decision for now, not an oversight. The relative-default design described below is the intended direction (already shipped on `master`) but has not been merged into this branch's `utils.js`/`index.html`.
-
-`frontend/js/utils.js` is intended to read a `<meta name="api-base">` tag from `index.html` at load time and fall back to a relative `/api` if the tag is absent:
+`frontend/js/utils.js` reads a `<meta name="api-base">` tag from `index.html` at load time and falls back to a relative `/api` if the tag is absent. The committed `index.html` has the tag only as a commented-out example, so the relative default is what ships:
 
 ```js
 const API = document.querySelector('meta[name="api-base"]')?.content || '/api';
@@ -50,7 +48,7 @@ The meta tag exists only as an **override**, for the one case the relative defau
 
 ## Load order is the dependency graph
 
-With no module system, **the order of the script tags in** `index.html` **is the only thing enforcing dependencies.** Moving a tag up or down is a breaking change. Several files carry a header comment naming the globals they expect to already exist — `frontend/js/study_modal.js` and `frontend/js/merge_tree.js` both open with one.
+With no module system, **the order of the script tags in** `index.html` **is the only thing enforcing dependencies.** Moving a tag up or down can be a breaking change. Several files carry a header comment naming the globals they expect to already exist — `frontend/js/study_modal.js` and `frontend/js/merge_tree.js` both open with one.
 
 The single most consequential line in the whole frontend is the first line of `frontend/js/utils.js`:
 
@@ -58,7 +56,7 @@ The single most consequential line in the whole frontend is the first line of `f
 const { useState, useEffect, useRef, useMemo, useCallback } = React;
 ```
 
-That one destructure is why every later file can call `useState(...)` bare, without a `React.` prefix and without importing anything. It is also why `utils.js` must load first. (A few components still write `React.useState` explicitly — `ModelPickerCard`, `SamplesBrowser` — which works identically and is harmless inconsistency.)
+That one destructure is why every later file can call `useState(...)` bare, without a `React.` prefix and without importing anything. It is also why `utils.js` must load first. (There are no `React.useState` calls. A few hooks are still written with the prefix: `React.useRef` in `SamplesBrowser` and `hooks/useColumnResize.js`, which works identically and is harmless inconsistency, and `React.useLayoutEffect` in `artifact_network.js`, a hook the destructure doesn't include.)
 
 ```mermaid
 flowchart LR
@@ -103,58 +101,68 @@ flowchart LR
 
 Arrows read *"defines globals consumed by"*. The chain is close to linear because the load order is literally sequential; the merge files form a sub-chain of their own (`merge_artifacts.js` defines `prepReachableSet`, `filterGraphByPrep`, `FileLink`, `FlagList` and `ArtifactOutputsView`; `merge_tree.js` defines `jobLabels` / `jobVariants`; `artifact_network.js` consumes them plus `SamplePeek` from `merge_detail.js`, and `study_detail.js` consumes `ArtifactNetwork`).
 
+The diagram shows the main files only; the inventory below lists all of them. Order matters for code that runs when a file loads. A name used inside a function body is looked up when the function runs, after every file has loaded, which is why `study_modal.js` can use `StudyHeader` from `study_detail.js`, a later file.
+
 ### File inventory
 
 
-| File                                     | Lines | Purpose                                                                                                              |
-| ---------------------------------------- | ----- | -------------------------------------------------------------------------------------------------------------------- |
-| `frontend/index.html`                    | 88    | Script tags, CDN dependencies (pinned, SRI), CSP meta, `api-base` note, cache-bust versions                         |
-| `frontend/style.css`                     | 1885  | Every style in the application. Tokens, layout, dark theme                                                           |
-| `frontend/js/utils.js`                   | 86    | Global hook destructure, `API`, `apiFetch`/`apiPost`/`apiPatch`/`apiDel`, CSRF token, `fetchStudyDetail`, `parseSSE` |
-| `frontend/js/icons.js`                   | 60    | Five inline stroke SVG components (`ChevronIcon`, `MergeIcon`, `SunIcon`, `MoonIcon`, `BoltIcon`)                    |
-| `frontend/js/loaders.js`                 | 168   | Canvas-drawn loading animations (`InfinityLoader`, `WreathLoader`)                                                    |
-| `frontend/js/auth.js`                    | 246   | `useAuth`, `LoginScreen` (one card per enabled login: `QiitaLogin`, classic-Qiita email + password; `MiintLogin`, qiita-miint login link + `qk_` token), `AccountBar` |
+| File                                     | Lines | Purpose |
+| ---------------------------------------- | ----- | ------- |
+| `frontend/index.html`                    | 90    | Script tags, CDN dependencies (pinned, SRI), CSP meta, `api-base` note, cache-bust versions |
+| `frontend/style.css`                     | 1980  | Every style in the application. Tokens, layout, dark theme |
+| `frontend/js/utils.js`                   | 218   | Global hook destructure, `API`, `apiFetch`/`apiJson`/`apiPost`/`apiPatch`/`apiDel`, CSRF token, `setUnauthorizedHandler`, `renderMarkdown`, `pinChipLabel`, `fetchStudyDetail`/`prefetchStudyDetails`/`clearStudyDetailCache`, `fetchStudyHeader`, `parseSSE` |
+| `frontend/js/icons.js`                   | 112   | Nine inline SVG components (`DotsIcon`, `ChevronIcon`, `ExpandCompressIcon`, `MergeIcon`, `SunIcon`, `MoonIcon`, `PinIcon`, `CopyIcon`, `CheckIcon`) |
+| `frontend/js/hooks/useDropdown.js`       | 89    | `useDropdown(computePos, {hoverClose})` — open state, positioning and dismissal for every custom dropdown (CLAUDE.md's Dropdown UI pattern): the panel is `position: fixed` at coordinates from the trigger's own rect, so a scrolling ancestor can't clip it, and is styled with `.cr-menu` / `.cr-menu-item`. Loads before `components.js`, whose `ChatRowMenu` uses it |
+| `frontend/js/loaders.js`                 | 168   | Canvas-drawn loading animations (`InfinityLoader`, `WreathLoader`) |
+| `frontend/js/auth.js`                    | 304   | `useAuth`, `LoginScreen` (one card per enabled login: `QiitaLogin`, classic-Qiita email + password; `MiintLogin`, qiita-miint login link + `qk_` token), `AccountBar` |
 | `frontend/js/hooks/useInputHistory.js`   | 84    | `useInputHistory(name, {transcript, resetKey})` — ↑ / ↓ recall like a shell. In a chat the composer walks that chat's own saved messages (raw text, as typed: optimistic messages keep `sent`), restarting on a chat switch; the Browse bar and the composer before a chat exists walk the last 50 entries kept in `localStorage` (`qe-history:<name>`) |
-| `frontend/js/context_bar.js`             | 82    | `ContextBar` — before the model chip: how full the chat's last request was, one colored segment per part, click for the breakdown (`useDropdown` panel). From the `context_usage` SSE event / the chat GET's `context_usage` (`chatCache[chatId].contextUsage`); after a model switch, rescaled to the new window until the next reply |
+| `frontend/js/context_bar.js`             | 83    | `ContextBar` — before the model chip: how full the chat's last request was, one colored segment per part, click for the breakdown (`useDropdown` panel). From the `context_usage` SSE event / the chat GET's `context_usage` (`chatCache[chatId].contextUsage`); after a model switch, rescaled to the new window until the next reply |
 | `frontend/js/hooks/useOutsideClose.js`   | 25    | `useOutsideClose(onClose, ignoreSelector)` — closes an always-open panel (the model picker) on a mousedown outside it |
 | `frontend/js/components.js`              | 813   | Shared components — samples browser, `SampleFieldsCard`, prep/artifact tables, `ToolCallCard`, model picker, slash menu |
 | `frontend/js/agent_timeline.js`          | 85    | `AgentMessageBubble`: an agent reply's timeline ("Working · Ns" / "Worked for Ns" header, a node per step and tool call joined by a rail, folds when done), then its answer. Styles in `agent_timeline.css` |
-| `frontend/js/hooks/useModelSelection.js` | 30    | Model choice with per-chat and global `localStorage` persistence                                                     |
-| `frontend/js/hooks/useScrollCollapse.js` | 27    | Collapses the chat topbar on scroll-down, expands on scroll-up or at the top                                         |
-| `frontend/js/browse_filters.js`          | 173   | Browse facet filters — `useBrowseFilters`, `FacetMultiSelect` (multi-select `useDropdown`), `YearRangeSlider`, `BrowseFilterBar` |
-| `frontend/browse_filters.css`            | 75    | Styles for the above (kept out of `style.css`, which is over the line cap)                                          |
+| `frontend/agent_timeline.css`            | 31    | `AgentMessageBubble`'s timeline: the header, a node per step and tool call, the rail (sibling of `style.css`, same reason) |
+| `frontend/js/prep_samples.js`            | 92    | `PrepGroupedSamples` — **Group by prep**: one collapsible group per prep (`/sample-preps`), each loading its samples on first open (`/preps/<pid>/samples`), with the clicked sample's metadata in a pane to the right. Styles in `frontend/study_detail.css` |
+| `frontend/js/hooks/useModelSelection.js` | 30    | Model choice with per-chat and global `localStorage` persistence |
+| `frontend/js/hooks/useUrlSync.js`        | 101   | `useUrlSync` plus the pure `hashToView` / `viewToPath` / `parseHash` / `buildHash` — hash routing for `view` and the study modal (see "URL routing" below) |
+| `frontend/js/hooks/useScrollCollapse.js` | 27    | Collapses the chat topbar on scroll-down, expands on scroll-up or at the top |
+| `frontend/js/hooks/useColumnResize.js`   | 30    | `useColumnResize(defaults)` — drag-to-resize table columns (the Sample Aggregation sample table); widths live in component state only |
+| `frontend/js/browse_filters.js`          | 193   | Browse facet filters — `useBrowseFilters`, `FacetMultiSelect` (multi-select `useDropdown`), `YearRangeSlider`, `BrowseFilterBar` |
+| `frontend/browse_filters.css`            | 83    | Styles for the above (kept out of `style.css`, which is over the line cap) |
 | `frontend/js/search_results_panel.js`    | 141   | `SearchResultsPanel` — the right-hand drawer a search tool's **View all →** opens, studies in relevance order (100 at a time). Resizable from its left edge (drag, or ← / → on the focused edge; 320px up to what leaves the chat 360px; remembered in `localStorage` `qe-results-panel-width`). Publishes `--drawer-space`, which `style.css` uses for `.main.merge-open`'s padding and the study modal's `.with-drawer` offset (both default to 430px for the merge panel) |
 | `frontend/search_results.css`            | 41    | The drawer's card grid — `auto-fill` columns of at least 260px (rank + the 220px `InlineStudyCard`): a column is added as soon as one more fits; in between, cards grow with the drawer up to +25% (275px) and stay centered, extra width shared around them — and its resize handle |
-| `frontend/aggregations.css`              | 109   | Sample Aggregation tab styles (sibling of `style.css`, same reason)                                                 |
-| `frontend/js/study_card.js`              | 41    | `StudyCard` — the study card shared by the Browse grid and the Sample Aggregation tab                               |
-| `frontend/js/app_state.js`               | 1022  | `useAppState()` — the whole application state and every action                                                       |
-| `frontend/js/app_render.js`              | 854   | `renderApp(s)` — sidebar, topbar, browse grid, chat transcript, composer                                             |
-| `frontend/js/merge_artifacts.js`         | 354   | Artifact graph filtering, BIOM cards, pipeline breadcrumb, global BIOM selector                                      |
+| `frontend/aggregations.css`              | 141   | Sample Aggregation tab styles (sibling of `style.css`, same reason) |
+| `frontend/js/study_card.js`              | 41    | `StudyCard` — the study card shared by the Browse grid and the Sample Aggregation tab |
+| `frontend/js/app_state.js`               | 1052  | `useAppState()` — the whole application state and every action |
+| `frontend/js/app_render.js`              | 862   | `renderApp(s)` — sidebar, topbar, browse grid, chat transcript, composer |
+| `frontend/js/merge_artifacts.js`         | 362   | Artifact graph filtering, BIOM cards, pipeline breadcrumb, global BIOM selector |
 | `frontend/js/merge_tree.js`              | 301   | Provenance forest — org-chart and indented-list renderers (Merge panel); `jobVariants` / `jobLabels` name sibling jobs that run the same command |
-| `frontend/js/merge_detail.js`            | 404   | Study summary card, sample peek, merge preview/validation, job status and history                                    |
-| `frontend/js/merge_workspace.js`         | 438   | `MergeWorkspacePanel`, `MergeStudySlot`, `MergesTab`                                                                 |
-| `frontend/js/artifact_network.js`        | 315   | `ArtifactNetwork` — the study view's Qiita-style left-to-right processing chart (artifact triangles, job circles; click a node for its files or parameters; archived artifacts hidden). Opens fitted to the whole graph; wheel zooms at the cursor, drag pans. In a chat reply (`zoomNeedsModifier`) only Ctrl/⌘ + wheel or a pinch zooms; `showPaths` lists a node's files as `FilePathRow`s (download, type, full path + copy). Styles in `frontend/artifact_network.css` |
-| `frontend/js/fastq_manifest.js`          | 39    | `FastqManifestSection` — per-artifact QIIME2 manifest download; hidden from the study view for now (2026-10)         |
-| `frontend/js/aggregation_detail.js`      | 307   | `AggregationDetail` (card grid, Data type / Processing pickers via `FacetMultiSelect`, xlsx + CSV links), `AggregationSampleTable` (paged checkboxes, Data type column, Show filter), `SampleMetadataPane` |
-| `frontend/js/aggregations.js`            | 198   | `useAggregations` (incl. `setStudyFileFilter`; `addStudy` takes an optional `file_filter`), `AggregateCardButton` (Browse "+ Aggregate"), `AggregationsTab` shell |
+| `frontend/js/merge_detail.js`            | 404   | Study summary card, sample peek, merge preview/validation, job status and history |
+| `frontend/js/merge_workspace.js`         | 438   | `MergeWorkspacePanel`, `MergeStudySlot`, `MergesTab` |
+| `frontend/js/artifact_network.js`        | 320   | `ArtifactNetwork` — the study view's Qiita-style left-to-right processing chart (artifact triangles, job circles; click a node for its files or parameters; archived artifacts hidden). Opens fitted to the whole graph; wheel zooms at the cursor, drag pans. In a chat reply (`zoomNeedsModifier`) only Ctrl/⌘ + wheel or a pinch zooms; `showPaths` lists a node's files as `FilePathRow`s (download, type, full path + copy). Styles in `frontend/artifact_network.css` |
+| `frontend/artifact_network.css`          | 66    | `ArtifactNetwork`'s chart (sibling of `style.css`, same reason) |
+| `frontend/js/fastq_manifest.js`          | 39    | `FastqManifestSection` — per-artifact QIIME2 manifest download; hidden from the study view for now (2026-10) |
+| `frontend/js/aggregation_detail.js`      | 403   | `AggregationDetail` (card grid, Data type / Processing pickers via `FacetMultiSelect`, xlsx + CSV links), `AggregationSampleTable` (paged checkboxes, Data type column, Show filter), `SampleMetadataPane` |
+| `frontend/js/aggregations.js`            | 229   | `useAggregations` (incl. `setStudyFileFilter`; `addStudy` takes an optional `file_filter`), `AggregateCardButton` (Browse "+ Aggregate"), `AggregationsTab` shell |
 | `frontend/js/study_actions.js`           | 31    | `StudyActions` — the study action row (Pin / Add to Project, + Aggregate, + Merge) shared by Browse cards and the study modal header |
 | `frontend/js/study_modal.js`             | 279   | `StudyModal` — the overlay shell (scroll-to-expand, expand button opens the study page) plus the add-to-project / add-to-merge bars |
 | `frontend/js/prep_search.js`             | 81    | `PrepSearch` — the prep search above Prep Templates and in Prep tree: digits list the preps whose ID starts with them; ↓ / ↑ highlight, Tab or Enter complete and select (the first match when none is highlighted), Escape closes. A `useDropdown` panel, rows pick on mousedown. Styles in `frontend/study_detail.css` |
 | `frontend/js/study_detail.js`            | 218   | `StudyHeader`, `StudyDetailBody`, `StudySamplesSection`, `PrepTemplatesSection`, `StudyOutputs` (the "Prep tree" section), `StudyPage`, `sampleFieldsFetcher` — the study view shared by the modal, `#/studies/<id>` and the chat widgets. Styles in `frontend/study_detail.css` |
+| `frontend/study_detail.css`              | 62    | The study view shared by the modal and `StudyPage`, and the grouped-samples split; undoes `.modal-card`'s overlay-only parts on the page |
 | `frontend/js/chat_slash.js`              | 53    | `STUDY_SLASH_COMMANDS` (`/preps /graph /files /aggregate /aggregations`) and `parseStudySlash` → `force_tool` |
-| `frontend/js/chat_study_widgets.js`      | 251   | `ChatStudyWidget` and one widget per study-tool payload kind (`STUDY_WIDGET_KINDS`), `chatWidgetCtx(s)`, the "Which study?" picker. Styles in `frontend/chat_widgets.css` |
+| `frontend/js/chat_study_widgets.js`      | 279   | `ChatStudyWidget` and one widget per study-tool payload kind (`STUDY_WIDGET_KINDS`), `chatWidgetCtx(s)`, the "Which study?" picker. Styles in `frontend/chat_widgets.css` |
+| `frontend/chat_widgets.css`              | 137   | The chat's study widgets (`chat_study_widgets.js`, `chat_aggregate_widget.js`) |
 | `frontend/js/chat_aggregate_widget.js`   | 224   | `AggregationProposalCard` (confirm card for a saved aggregation), `ChatAggregationUpdate` (an add to this chat's aggregation, with Undo), `AggregationSavedWidget`, `AggregationListWidget` |
 | `frontend/js/chat_aggregation_bar.js`    | 47    | `ChatAggregationBar` — this chat's temporary aggregation above the composer: study chips, View, CSV / xlsx, Save as…, Clear |
 | `frontend/js/chat_workspace_widget.js`   | 81    | `WorkspaceUpdateCard` — `add_to_workspace` / `create_workspace`: added and skipped studies, Undo (removes them, and a just-created empty workspace), Open workspace. Syncs the sidebar once on mount through `ctx.workspaces` (`app_state.js`) |
 | `frontend/js/chat_export_widget.js`      | 56    | `TableExportCard` — `export_table`: a five-row preview and CSV / TSV links to `/api/chat-exports/<id>.<ext>`; an aggregation export links that aggregation's own export route |
-| `frontend/js/app.js`                     | 38    | `App` (auth gate), `AuthenticatedApp`, `ReactDOM.createRoot`                                                         |
+| `frontend/js/app.js`                     | 47    | `App` (auth gate), `AuthenticatedApp`, `ReactDOM.createRoot` |
 
 
 
 
 ### Cache busting is manual
 
-Every script tag carries a hand-maintained query string — `js/app_render.js?v=18`, `style.css?v=39`. The version numbers are unrelated to each other and are bumped by whoever edits the file.
+Every script tag carries a hand-maintained query string — `js/app_render.js?v=54`, `style.css?v=72`. The version numbers are unrelated to each other and are bumped by whoever edits the file.
 
 The failure mode is the obvious one, and it is worth naming because it costs debugging time: **if you change a file and forget to bump its `?v=`, returning users keep running the cached old copy.** Your machine, which reloaded during development with the cache disabled, shows the fix working. Theirs does not. The symptom is a bug report describing behaviour that no longer exists in the source, and the first diagnostic step is a hard reload rather than a code read. There is no automation guarding this — no content hash, no build step to compute one — which is one more thing TKT-020 would incidentally fix.
 
@@ -164,9 +172,9 @@ The failure mode is the obvious one, and it is worth naming because it costs deb
 
 ## State: one mega-hook
 
-`frontend/js/app_state.js :: useAppState` is the entire client state layer. It is one function, it calls roughly forty `useState` hooks and four `useRef`s, and it returns a flat object of **96 keys**: setters, values, refs, action functions, and memoised derived values, all in one namespace.
+`frontend/js/app_state.js :: useAppState` is the entire client state layer. It is one function, it calls 47 `useState` hooks and five `useRef`s, and it returns a flat object of **128 keys**: setters, values, refs, action functions, and memoised derived values, all in one namespace.
 
-There is no context provider, no reducer, no store library, and no state colocation. `frontend/js/app_render.js :: renderApp` opens by destructuring 91 of those 96 keys in one statement and threads them down as props.
+There is no context provider, no reducer, no store library, and no state colocation. `frontend/js/app_render.js :: renderApp` opens by destructuring 127 of those 128 keys in one statement and threads them down as props.
 
 The buckets, roughly:
 
@@ -175,8 +183,8 @@ The buckets, roughly:
 | ------------- | ------------------------------------------------------------------------------------------------------------------ |
 | Projects      | `projects`, `projLoading`, `openProjId`, `openProject`, `projInnerTab`, `projDetailLoading`                        |
 | Navigation    | `view`, `sidebarCollapsed`, `topTitle`                                                                             |
-| Chats         | `chatCache`, `globalChats`, `chatLoading`, `activeMsgs`, `lastContent`                                             |
-| Browse/search | `query`, `results`, `firstStudies`, `searching`, `searched`, `sqlQuery`, `showSql`, `deepSearch`, `displayStudies` |
+| Chats         | `chatCache`, `globalChats`, `chatLoading`, `activeMsgs`, `showArchivedGlobal`, `archivedGlobalChats`               |
+| Browse/search | `query`, `results`, `searching`, `searched`, `deepSearching`, `sqlQuery`, `showSql`, `bf`, `displayStudies`       |
 | Composer      | `input`, `sending`, `compErr`, `slashMatches`, `slashIndex`, `slashDismissed`, `canSend`, `taRef`                  |
 | Model         | `selectedModel`, `showModelPicker`, `anthropicKeySet`                                                              |
 | Merge         | `mergeWorkspaceId`, `showMergePanel`, `pendingMergeStudy`                                                          |
@@ -186,11 +194,11 @@ The buckets, roughly:
 
 **Why it works at this size.** Every action needs several of these at once, and most of them are genuinely global — `view` and `chatCache` and `openProject` are read by the sidebar, the topbar, the transcript, and the composer simultaneously. Splitting them into providers would mean either a provider per bucket with cross-bucket actions reaching through several `useContext` calls, or one provider holding the same object, which is what already exists minus a layer. There is exactly one consumer (`renderApp`), so prop drilling is one level deep. The pattern is legible: to find where anything is set, open one file and search.
 
-**What it costs.** `useAppState` is called from `AuthenticatedApp`, which renders `renderApp(s)` — so **any state change anywhere re-renders the entire application tree.** Typing one character into the composer updates `input`, which re-renders the sidebar, the study grid, and every message in the transcript. React's reconciler makes this survivable rather than free, and it becomes measurable in long chats with many rendered `SamplesReportBubble` sections. Nothing is memoised at the component level; the only `useMemo` calls guard derived values inside the hook, not subtree renders.
+**What it costs.** `useAppState` is called from `AuthenticatedApp`, which renders `renderApp(s)` — so **any state change anywhere re-renders the entire application tree.** Typing one character into the composer updates `input`, which re-renders the sidebar, the study grid, and every message in the transcript. React's reconciler makes this survivable rather than free, and it becomes measurable in long chats with many rendered `SamplesReportBubble` sections. Memoisation at the component level is limited to two places: `ToolCallCard` is wrapped in `React.memo` with a custom comparator (`toolCardPropsEqual`, below), and `MarkdownText` (`components.js`) caches its rendered HTML with `useMemo`, so a re-render doesn't re-parse and re-sanitize every message's markdown.
 
-The secondary cost is that a 96-key return and a 91-key destructure must be kept in agreement by hand. They currently are: five keys are returned and never destructured (`loadProjects`, `fetchProjectDetail`, `loadGlobalChats`, `loadFirstStudies`, `lastContent`), and nothing is destructured that is not returned. `lastContent` exists only to drive a scroll effect inside the hook; the four loaders are called internally on mount. They are dead weight in the return value, not bugs.
+The secondary cost is that a 128-key return and a 127-key destructure must be kept in agreement by hand. They currently are: one key, `workspaces`, is returned but not destructured, because `chatWidgetCtx(s)` reads it as `s.workspaces`; nothing is destructured that is not returned.
 
-**The exit** is TKT-036, which proposes splitting `app_state.js` into `sse_helpers.js`, expanded `loaders.js`, `search_helpers.js`, and `chat_actions.js`, leaving a ~200-line hook. Some of the groundwork has already landed — `useModelSelection` was extracted (TKT-033), and the project-chat and global-chat `sendMessage` branches were deduplicated behind a shared `streamChat`. The file split itself is unstarted, and `app_state.js` remains over the repo's 750-line cap at 1022.
+**The exit** is TKT-036, which proposes splitting `app_state.js` into `sse_helpers.js`, expanded `loaders.js`, `search_helpers.js`, and `chat_actions.js`, leaving a ~200-line hook. Some of the groundwork has already landed — `useModelSelection` was extracted (TKT-033), and the project-chat and global-chat `sendMessage` branches were deduplicated behind a shared `streamChat`. The file split itself is unstarted, and `app_state.js` remains over the repo's 750-line cap at 1052.
 
 ### `chatCache`
 
@@ -200,15 +208,15 @@ One object, keyed by chat ID, holding every chat opened this session:
 chatCache[chatId] = {
   messages,               // [{role, content, isStreaming, steps, segments, ui, …}]
   title,                  // string; also mirrored into the sidebar list
-  pinnedStudies,          // [studyId] — server-authoritative after each turn
+  pinnedStudyMeta,        // [{study_id, study_title}] — server-authoritative after each turn
   totalStudiesInProject,  // for the "N of M studies in context" hint
-  ctxStudies,             // [study] — global chats only, seeded from Browse
+  contextUsage,           // the last request's context_usage, for the context bar
 }
 ```
 
 Both project chats and global chats share this one map, keyed by chat ID alone, which is why `view` has to carry `projId` separately — the cache cannot tell you which project a chat belongs to.
 
-`ctxStudies` is the one field that is **session-only**. It is written when a chat is created from the Browse view (carrying the pinned study chips forward) but `hydrateChatCache` never restores it from the server, because the server does not persist it. Reload the page and reopen that chat and the context bar is empty, even though the studies were sent with the original message. Pinned studies, which *are* persisted, are the durable mechanism.
+Studies staged with **+ Pin** in Browse, before any chat exists, live in `ctxStudies` (app state, not a cache field). They don't stay client-side: when the first message creates the chat, `pinStagedStudies` POSTs each one as a real pin, one request at a time because the server enforces the 10-pin cap per request. They then survive a reload like any other pin.
 
 ---
 
@@ -220,7 +228,9 @@ Navigation is a tagged union in a single state variable:
 
 ```js
 { type: 'browse' }
-{ type: 'merges' }
+{ type: 'aggregations' }                   // the Sample Aggregation tab
+{ type: 'study', studyId }                 // the full study page; with fromModal: true, its Back is history.back()
+{ type: 'merges' }                         // only when SHOW_MERGES is true, and it is false
 { type: 'project-chat', projId, chatId }   // chatId may be null
 { type: 'global-chat',  chatId }           // chatId may be null
 ```
@@ -229,10 +239,10 @@ Navigation is a tagged union in a single state variable:
 
 ```mermaid
 stateDiagram-v2
-    [*] --> browse: every page load
+    [*] --> browse: page load with no hash<br/>(otherwise the view the hash names)
 
-    browse --> merges: topbar nav
-    merges --> browse: topbar nav
+    browse --> aggregations: topbar nav
+    aggregations --> browse: topbar nav
 
     browse --> global_chat: sendMessage()<br/>creates a chat first
     browse --> project_chat: sidebar chat click
@@ -254,7 +264,7 @@ stateDiagram-v2
 
 
 
-The `browse → global-chat` transition is the interesting one. Sending a message from Browse is not a navigation the user asks for: `sendMessage` sees `view.type === 'browse'`, creates a global chat, snapshots the current `ctxStudies` into its cache entry, clears them, and rewrites `view` — all before the first network call for the message itself.
+The `browse → global-chat` transition is the interesting one. Sending a message from Browse is not a navigation the user asks for: `sendMessage` sees `view.type === 'browse'`, creates a global chat, rewrites `view`, clears `ctxStudies`, and pins the staged studies on the server through `pinStagedStudies` — all before the message itself is sent.
 
 ### URL routing
 
@@ -262,10 +272,11 @@ The `browse → global-chat` transition is the interesting one. Sending a messag
 
 The hash has two independent parts — a path for `view`, and an optional `?study=<id>` suffix layered on top for the study modal, since studies are global (not owned by a project or chat) and the same suffix works after any path:
 
-- `#/browse` → `{type:'browse'}` (a bare `#/` or no hash is also accepted and treated the same, for old links); `#/merges` → `{type:'merges'}` (only if `SHOW_MERGES` is on)
+- `#/browse` → `{type:'browse'}` (a bare `#/`, no hash, or anything unmatched is treated the same); `#/aggregations` → `{type:'aggregations'}`; `#/merges` → `{type:'merges'}` only if `SHOW_MERGES` is on (it is off, so `#/merges` lands on Browse)
 - `#/projects/:projId/chats/:chatId` → `{type:'project-chat', ...}`; `#/chats/:chatId` → `{type:'global-chat', ...}`
 - `#/studies/:studyId` → `{type:'study', studyId}` — the full study page (`StudyPage`). The modal's expand button opens it with `fromModal: true` (not part of the hash), so the page's Back is `history.back()` to the modal; opened cold, Back goes to Browse.
 - `?study=<id>` appended to any of the above opens that study's modal on top of the backdrop, e.g. `#/chats/abc123?study=104`
+- `#/login?next=<hash>` is not a view. While signed out, `app.js` moves the address bar there and keeps the hash you came with in `next`; after sign-in it restores that hash.
 
 `useUrlSync` seeds `view`/`modalStudy`'s initial `useState` from the hash on mount, restores on `hashchange` (Back/Forward and manual edits), and pushes the hash whenever `view`/`modalStudy` change — guarded by comparing full hash strings so the write-effect and the `hashchange` listener don't echo each other into a redundant refetch loop. Chat links are personal deep links only: opening one still goes through the existing session-cookie + `user_id` ownership checks unchanged, so a link only resolves for its owner. Studies have no such restriction (gated only by `is_study_public`), but a link opened cold needs `GET /api/studies/<id>` (`study_routes.py`) to populate title/abstract/PI, since `.../detail` alone doesn't carry that metadata.
 
@@ -279,7 +290,7 @@ This is the most distinctive idea in the frontend, and it is a stated rule in `C
 
 > **The invariant.** After any mutation, splice the server's response body into local React state. Never re-fetch to discover what changed.
 
-Every mutating endpoint is designed to return the new state of the thing it mutated — the updated project, the created chat, the current pinned-study list. The client's job is to put that where it belongs. The result is that adding a study, creating a chat, deleting a chat, and pinning a study all render instantly, with no spinner and no visible reload of the sidebar. Four examples, and the reasoning behind each.
+Every mutating endpoint is designed to return the new state of the thing it mutated — the updated project, the created chat, the current pinned-study list. The client's job is to put that where it belongs. The result is that adding a study, creating a chat, deleting a chat, and pinning a study all render instantly, with no spinner and no visible reload of the sidebar. Four examples and the reasoning behind each, then the places where the rule doesn't hold yet.
 
 ### 1. `optimisticAppend` — two messages, one setState, zero network
 
@@ -296,7 +307,7 @@ messages: [
 
 Both are needed up front. The user's message must appear the instant Enter is pressed. The assistant placeholder must exist before the first SSE frame arrives, because every subsequent streaming update is a mutation of *the last message in the array* — there is no code path that creates the assistant message lazily on first token. It also gives the loading indicator somewhere to live: an assistant message that is `isStreaming` with no content yet renders a loader.
 
-Note the `|| { messages: [], title: userMsg.slice(0, 60) }` fallback. Sending into a chat that is not in the cache creates the entry rather than dropping the message.
+Note the `|| { messages: [], title: truncateTitle(userMsg) }` fallback (`truncateTitle` keeps the first 60 characters). Sending into a chat that is not in the cache creates the entry rather than dropping the message.
 
 ### 2. `patchLast` — the smallest possible streaming update
 
@@ -317,13 +328,15 @@ Every streaming handler is built on it: token accumulation, step markers, the er
 
 ### 3. Creating a chat — seed the cache, then prepend to the list
 
-`createGlobalChatAndSeed` and `createProjChatAndSeed` do the same two things in the same order:
+`createGlobalChatAndSeed` seeds the cache, then prepends the chat to the sidebar list:
 
 ```js
 const chat = await res.json();
 setChatCache(prev => ({ ...prev, [chat.chat_id]: { messages: [], title, … } }));
-setGlobalChats(prev => [chat, ...prev]);   // or: patch openProject.chats
+setGlobalChats(prev => sortChatsForDisplay([chat, ...prev]));
 ```
+
+`createProjChatAndSeed` only seeds the cache. Its caller `newProjChat` (the **+ New chat** button) then prepends the chat to `openProject.chats`; its other caller, `ensureChatId`, doesn't (see below).
 
 **Seeding the cache first is what makes the subsequent** `setView` **safe.** The moment `view.chatId` points at the new chat, `renderApp` reads `chatCache[view.chatId]` for the title, the pinned-study bar, and the transcript. If the entry did not exist yet, the chat would render as empty-and-unknown for a frame, and `hydrateChatCache` would fire a pointless fetch for a chat the client has itself created and knows to be empty.
 
@@ -331,22 +344,33 @@ Prepending to `globalChats` (or to `openProject.chats`) rather than calling `loa
 
 Deletion is the mirror image: `delete` the cache key, filter the list, and reset `view.chatId` to `null` if the deleted chat was the one on screen.
 
-### 4. `pinStudy` — optimistic, then reconcile
+### 4. `mutatePin` — optimistic, then adopt or roll back
 
-Pinning writes the new ID into `pinnedStudies` immediately, then awaits the request, and *then* overwrites the local array with the server's `pinned_studies` if the response carried one:
+`pinStudy` and `unpinStudy` both go through `mutatePin`. It patches `pinnedStudyMeta` at once, sends the request, and then either adopts the server's `pinned_study_meta` from the response or restores the list it had before and shows why:
 
 ```js
-setChatCache(/* optimistic: append studyId */);
-const res = await apiPost(`…/pinned/${studyId}`, {});
-if (res?.ok) {
-  const data = await res.json();
-  if (data.pinned_studies) setChatCache(/* replace with server list */);
+const before = chatCache[chatId]?.pinnedStudyMeta;
+patchChat(chatId, optimistic);                       // the chip appears (or goes) on click
+try {
+  applyPinResult(chatId, await request(base));       // adopt data.pinned_study_meta
+} catch (e) {
+  patchChat(chatId, () => ({ pinnedStudyMeta: before || [] }));   // roll back
+  setCompErr(e.message || failMsg);
 }
 ```
 
-The optimistic step exists for feedback — the chip appears on click. The reconcile step exists because the server enforces a cap of 10 pinned studies per chat, and it may also have pins the client does not know about. The client's guess is a prediction; the server's list is the truth, and the truth wins as soon as it arrives. `unpinStudy` does the optimistic half only, since removal cannot exceed a cap.
+The optimistic step exists for feedback. The reconcile step exists because the server enforces a cap of 10 pinned studies per chat, and it may also have pins the client does not know about. The client's guess is a prediction; the server's list is the truth, and the truth wins as soon as it arrives. A pin that doesn't land comes back as a 409 with the reason (`helpers/request_utils.py :: pin_response`), which `apiJson` throws, so the chip is rolled back instead of staying on screen with nothing behind it.
 
-Both swallow network errors in a bare `catch (_) {}`, which means a failed pin leaves the UI showing a chip that does not exist server-side until the next hydrate. That is a real, if minor, divergence from the invariant.
+### Where the rule doesn't hold yet
+
+- **Three paths re-fetch.** `createProject` and `createProjectAndMoveChat` call `loadProjects()` after the POST, and `deleteProject` calls it after the DELETE.
+- **Three sidebar mutations leave a list stale until a reload** (or, for a project's list, until the project is reopened):
+  - `removeChatFromProject` never adds the chat to `globalChats`, which load only on mount, so it disappears from both lists.
+  - `moveGlobalChatToProject` doesn't add the chat to `openProject.chats` when the target is the open project.
+  - A project chat created on first send (`ensureChatId` → `createProjChatAndSeed`) is never added to `openProject.chats`.
+- **The "Select a chat" placeholder** (`app_render.js:722`) can never render: its condition requires `!isChat`, which is false for every project-chat view. A project view with no chat open shows the composer instead, and sending from it takes the `ensureChatId` path above.
+
+These are tracked in TKT-110.
 
 ---
 
@@ -359,7 +383,7 @@ The Qiita PostgreSQL database is slow enough that avoiding a request is worth re
 ### `hydrateChatCache` — one fetch per chat per session
 
 ```js
-const hydrateChatCache = async (type, projId, chatId) => {
+const hydrateChatCache = async (view, chatId) => {
   if (chatCache[chatId]) return;
   …
 };
@@ -367,17 +391,18 @@ const hydrateChatCache = async (type, projId, chatId) => {
 
 The first line is the whole design. Opening a chat you have already opened this session is free — no request, no loading state, and your scroll position and expanded sections are exactly where you left them. Reopening only re-fetches after a page reload.
 
-`openProjChat` and `openGlobChat` each check the same condition again before setting `chatLoading`, so the spinner does not flash for a cached chat. On hydrate, persisted `ui_payload` values are lifted onto `m.ui` and `segments` is initialised to `null`, which is the flag that puts a message on the legacy rendering path — see [`06-streaming-and-chat.md`](06-streaming-and-chat.md) for what that distinction means.
+`openChat` (behind both `openProjChat` and `openGlobChat`) checks the same condition again before setting `chatLoading`, so the spinner does not flash for a cached chat. On hydrate, persisted `ui_payload` values are copied onto `m.ui` and `segments` is set to `null`. An agent message still renders as `AgentMessageBubble`, from `m.ui.segments`, because the renderer also accepts `m.ui.kind === 'agent_segments'` — see [`06-streaming-and-chat.md`](06-streaming-and-chat.md) for the tri-state.
 
 The guard reads `chatCache` from the render closure, so two clicks on the same uncached chat within one render cycle can start two fetches. Both write the same data, so the consequence is a duplicated request rather than a wrong result.
 
 ### `fetchStudyDetail` — a result cache *and* an in-flight cache
 
-`frontend/js/utils.js` keeps two module-scope maps:
+`frontend/js/utils.js` keeps two module-scope maps and a generation counter:
 
 ```js
 const _studyDetailCache    = new Map();  // studyId → resolved detail
 const _studyDetailInflight = new Map();  // studyId → pending promise
+let _studyDetailGen = 0;                 // bumped by clearStudyDetailCache()
 ```
 
 The second one is the important one, and the reason it exists is a specific observed pathology. A single agent turn can render several `SamplesReportBubble` components at once, each of which calls `ensureDetail()` on mount for prep and artifact tables. Open the study modal for one of those studies and that is another caller. With only a result cache, all of them would miss simultaneously — the first request has not resolved yet, so there is nothing to hit — and fire N parallel `/studies/<id>/detail` requests for the same study. Each of those runs several dependent queries against a database where a single study's detail can take seconds, against a connection pool of 8 per worker (see [`01-architecture.md`](01-architecture.md)).
@@ -389,13 +414,15 @@ Two behaviours follow from where the cache write sits:
 - **A 404 maps to** `{ isPrivate: true }` rather than throwing. Qiita returns 404 for studies the user cannot see, and that is a legitimate state to render — `StudyDetailBody` shows a "private study" panel instead of an error. It is a normal result, not a failure.
 - That mapping happens **before** the `_studyDetailCache.set`, so private studies are never cached and re-request on every open. Errors are likewise uncached, which is correct; the private case is an oversight of the same code path.
 
+Detail can differ per viewer, so one session's copies must not outlive it. `auth.js` calls `clearStudyDetailCache()` on sign-out and when the session is lost: it empties both maps and bumps `_studyDetailGen`, and a reply still in flight from before is handed to its caller but not cached.
+
 `openStudyModal` holds an `AbortController` to guard its `setState` against a stale modal, but does not pass the signal down into `fetchStudyDetail`. That is the right call given the shared cache — aborting a coalesced request would cancel it for every other component awaiting the same promise.
 
 ### Lazy sub-section mounts
 
 Detail is not fetched with the thing that might display it. `PrepsTable` and `ArtifactsTable` both take an `onMount` callback and fire it from a `useEffect` with an empty dependency array, and `CollapsibleSection` renders `children` only while open. Together that means a collapsed "Prep Templates" section never mounts its table, so `ensureDetail()` never runs, so no request is made — until you actually expand it. The `detailReqRef` guard inside `SamplesReportBubble` makes the callback idempotent across the two sections that share it.
 
-The same principle is not applied on the merge page, where `MergesTab` fetches full detail for every workspace in parallel on mount and `GlobalBiomSelector` fans out unbounded study-detail fetches on Smart Select. That is TKT-012.
+The same principle is not applied on the merge page, where `MergesTab` fetches full detail for every workspace in parallel on mount and `GlobalBiomSelector` fires one study-detail fetch per workspace study at once on Smart Select (at most five, the workspace cap). That is TKT-012.
 
 ---
 
@@ -437,9 +464,9 @@ function AuthenticatedApp({ identity, onLogout }) {
 }
 ```
 
-`useAppState` fires four requests on mount — `/projects`, `/global-chats`, `/studies/first`, `/settings`. Because `AuthenticatedApp` is a separate component that `App` returns only in the `authenticated` branch, `useAppState` **is never called at all** in the other three states. Not called-and-discarded; not mounted. React cannot run a hook belonging to a component it never renders.
+`useAppState` fires six requests on mount — `/projects`, `/global-chats`, `/studies/first`, `/settings`, plus `/aggregations` and `/search/facets` from the `useAggregations` and `useBrowseFilters` hooks it calls — and more when the hash names a chat, a project or a study. Because `AuthenticatedApp` is a separate component that `App` returns only in the `authenticated` branch, `useAppState` **is never called at all** in the other three states. Not called-and-discarded; not mounted. React cannot run a hook belonging to a component it never renders.
 
-Doing this with a conditional inside one component would be a Rules-of-Hooks violation. Doing it with an `if (!authenticated) return` guard inside every loader would be four guards to maintain and one to forget. The component boundary makes it structural: the four requests cannot fire before there is a session, and a 401 storm on first load is impossible by construction.
+Doing this with a conditional inside one component would be a Rules-of-Hooks violation. Doing it with an `if (!authenticated) return` guard inside every loader would be six guards to maintain and one to forget. The component boundary makes it structural: none of these requests can fire before there is a session, and a 401 storm on first load is impossible by construction.
 
 ### No token storage
 
@@ -461,13 +488,13 @@ Full server-side treatment is in [`02-authentication.md`](02-authentication.md).
 
 Four tiers, distinguished by what they know about.
 
-`components.js` **— knows nothing about the application.** Everything here takes props and returns markup: `SamplesBrowser`, `PrepsTable`, `ArtifactsTable`, `CollapsibleSection`, `InlineStudyCard`, `SamplesReportBubble`, `SystemsStatusBubble`, `ToolCallCard`, `ToolResultWidget`, `ModelPickerCard`, `PlusMenu`, `SlashCommandMenu`, `PinnedBar`. Several hold their own local state — a filter string, an expanded flag, a split-pane percentage — but none reach into `useAppState`. This is also where two registries live that other files consume by name: `SLASH_COMMANDS` and the `_NRP_MODELS` / `_CLAUDE_MODELS` lists. At 684 lines it is the largest JS file and over the repo cap (TKT-038).
+`components.js` **— knows nothing about the application.** Everything here takes props and returns markup: `SamplesBrowser`, `PrepsTable`, `ArtifactsTable`, `CollapsibleSection`, `InlineStudyCard`, `SamplesReportBubble`, `SystemsStatusBubble`, `ToolCallCard`, `ToolResultWidget`, `ModelPickerCard`, `PlusMenu`, `SlashCommandMenu`, `PinnedBar`. Several hold their own local state — a filter string, an expanded flag, a split-pane percentage — but none reach into `useAppState`. This is also where two registries live that other files consume by name: `SLASH_COMMANDS` and the `_NRP_MODELS` / `_CLAUDE_MODELS` lists. At 813 lines it is over the repo's 750-line cap (TKT-038).
 
-`app_render.js` **— knows everything, owns nothing.** One function, `renderApp(s)`, that destructures the state object and lays out the shell: sidebar (workspaces, chats, studies), topbar (nav, merge toggle, theme toggle), the browse grid, the chat transcript, the composer, and the two overlays. It holds no state of its own — every value it reads and every handler it calls came in through `s`. It is where the `view` dispatch happens, and where the per-message branch decides between `AgentMessageBubble`, `SamplesReportBubble`, `SystemsStatusBubble`, and the plain markdown bubble. 601 lines, over cap (TKT-037).
+`app_render.js` **— knows everything, owns nothing.** One function, `renderApp(s)`, that destructures the state object and lays out the shell: sidebar (workspaces, chats, studies), topbar (nav, merge toggle, theme toggle), the browse grid, the chat transcript, the composer, and the two overlays. It holds no state of its own — every value it reads and every handler it calls came in through `s`. It is where the `view` dispatch happens, and where the per-message branch decides between `AgentMessageBubble`, `SamplesReportBubble`, `SystemsStatusBubble`, and the plain markdown bubble. 862 lines, over cap (TKT-037).
 
-**The four** `merge_`* **files — a self-contained feature.** They form their own load-ordered chain and are the only part of the frontend that manages substantial state outside `useAppState`; `MergeWorkspacePanel` runs its own fetches, validation polling, and job status. `app_state.js` holds only the three keys needed to *open* the feature (`mergeWorkspaceId`, `showMergePanel`, `pendingMergeStudy`). The seam is deliberate — merge is reachable both as a full page (`view.type === 'merges'`, rendered `embedded`) and as a slide-over panel from anywhere else, and the same component serves both.
+**The four** `merge_`* **files — a self-contained feature.** They form their own load-ordered chain and are the only part of the frontend that manages substantial state outside `useAppState`; `MergeWorkspacePanel` runs its own fetches, validation polling, and job status. `app_state.js` holds only the three keys needed to *open* the feature (`mergeWorkspaceId`, `showMergePanel`, `pendingMergeStudy`). The seam is deliberate — merge is reachable both as a full page (`view.type === 'merges'`, rendered `embedded`) and as a slide-over panel from anywhere else, and the same component serves both. Both are switched off for now: `const SHOW_MERGES = false` (`app_state.js`) hides the nav tab, the panel toggle, every **+ Merge** button, `AddToMergeBar` and the `#/merges` route.
 
-`study_modal.js` **— a bridge.** `StudyModal` is presentational, but `AddToProjectBar` and `AddToMergeBar` each fetch their own list and post their own mutation, because the modal is reachable from contexts that have no relevant surrounding state (an inline study card inside a tool result, for instance). Since 2026-10 the modal is only the overlay: scrolling down auto-expands it to fullscreen (scrolling back up at the top restores it), and the expand button opens the study page instead of toggling fullscreen.
+`study_modal.js` **— a bridge.** `StudyModal` is presentational, but `AddToProjectBar` and `AddToMergeBar` (shown only when `SHOW_MERGES` is on) each fetch their own list and post their own mutation, because the modal is reachable from contexts that have no relevant surrounding state (an inline study card inside a tool result, for instance). Since 2026-10 the modal is only the overlay: scrolling down auto-expands it to fullscreen (scrolling back up at the top restores it), and the expand button opens the study page instead of toggling fullscreen.
 
 `study_detail.js` **— the study view.** `StudyHeader` and `StudyDetailBody` render the same study in the modal and on `StudyPage` (`#/studies/<id>`, which loads its own header and goes through `fetchStudyDetail`, so coming from the modal costs nothing). Both callers key the body by study id. The page reuses `.modal-card` for its sticky header and section styles; `study_detail.css` undoes the overlay-only parts. Sections, in order:
 
@@ -486,14 +513,15 @@ The Per-sample FASTQ section is not rendered for now. `ArtifactNetwork` draws ev
 - **Data:** the widget loads what it shows through the study view's own endpoints and caches (`fetchStudyDetail`, `/sample-preps`, `/preps/<k>/samples`, `/samples/<id>`). A reloaded chat therefore re-renders its widgets.
 - **Reuse:** the widgets reuse the study view's components: `PrepTemplatesSection`, `StudySamplesSection`, `PrepGroupedSamples` (with a `dataType` filter), `SampleFieldsCard`, and `ArtifactNetwork` with `zoomNeedsModifier` and `showPaths`.
 - **Layout:** each sits in an error boundary under a head with **Open study ↗**. That is a real `#/studies/<id>` link: a plain click opens the page in place with `fromModal: true`, so Back returns to the chat.
-- **App state:** the widgets reach it through one `widgetCtx` (`chatWidgetCtx(s)`, built in `app_render.js`):
+- **App state:** the widgets reach it through one `widgetCtx` (`chatWidgetCtx(s)`, defined in `chat_study_widgets.js` and called on every render from `app_render.js`):
   - `agg` — the app's single `useAggregations`, so an Add from the chat updates the Sample Aggregation tab;
+  - `workspaces` — the sidebar's workspace list and an `apply` that patches it from a returned project (`WorkspaceUpdateCard`);
   - `sending`;
   - `openStudyPage`;
-  - `openAggregations`;
+  - `openAggregations`, and `openAggregation(id)` for one aggregation;
   - `sendCommand`, which the "Which study?" picker uses to re-send the command with the chosen id.
 - **Study card:** every study display opens with `ChatStudyCard`: the Browse grid's `StudyCard`, look only (no click, no buttons). The study report (`SamplesReportBubble`) and the aggregation card use it too, and the "Which study?" picker is a grid of them with **Use** as each card's only action. It shows what the payload has at once, then the full header from `fetchStudyHeader` (`utils.js`), which caches `GET /studies/<id>` per study with in-flight de-duplication, like `fetchStudyDetail`.
-- **Memo:** `ToolCallCard` is memoized, and `widgetCtx` is rebuilt every render. So `toolCardPropsEqual` compares its live parts (`agg.aggregations` and `sending`), not the object.
+- **Memo:** `ToolCallCard` is memoized, and `widgetCtx` is rebuilt every render. So `toolCardPropsEqual` compares its live parts (`agg.aggregations`, `workspaces.list` and `sending`), not the object, as well as `seg`, `msgKey` and the `pinnedStudyIds` contents.
 
 **This chat's aggregation.** `useAggregations` holds saved aggregations and every chat's temporary one (`chat_id` set).
 - **Tab and Browse picker:** both list only saved ones.
@@ -505,10 +533,12 @@ The Per-sample FASTQ section is not rendered for now. `ArtifactNetwork` draws ev
 
 ### Markdown and XSS
 
-Model output is untrusted input, and it is rendered as HTML in exactly two places — `app_render.js` for legacy plain-token messages, and `agent_timeline.js :: AgentMessageBubble` for agent text segments. Both go through the same pipeline:
+Model output is untrusted input, and it is rendered as HTML in exactly two places — `app_render.js` for legacy plain-token messages, and `agent_timeline.js :: AgentMessageBubble` for agent text segments. Both render through `MarkdownText` (`components.js`), which memoises `renderMarkdown(content)` (`utils.js`):
 
 ```js
-dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(marked.parse(content)) }}
+const raw = marked.parse(src);
+let html  = DOMPurify.sanitize(raw, { ADD_ATTR: ['target'] });
+// then: external links get target="_blank" rel="noopener noreferrer"; tables get a scroll wrapper
 ```
 
 `marked.parse` produces HTML from the model's markdown; `DOMPurify.sanitize` strips scripts, event handlers, and dangerous URLs from it. **The sanitize step is the mitigation, and it must never be dropped from either call site.** If DOMPurify is missing — its CDN file failed the SRI check or didn't load — `utils.js :: renderMarkdown` shows the text HTML-escaped rather than unsanitized. This matters more here than in a typical application because the CSRF token lives in a JavaScript variable, so successful script injection in the page defeats it — the dependency is noted from the other direction in [`02-authentication.md`](02-authentication.md). Everything else the model influences (tool labels, result summaries, SQL text) is rendered as text nodes, not HTML.
@@ -519,37 +549,39 @@ dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(marked.parse(content)) }}
 
 ## Styling and theming
 
-`frontend/style.css` is 1,885 lines and the largest single file in the repository. There is no preprocessor, no CSS-in-JS, and no utility framework — one stylesheet, plain CSS, organised by feature with comment banners.
+`frontend/style.css` is 1,980 lines and the largest source file in the repository. There is no preprocessor, no CSS-in-JS, and no utility framework — one stylesheet, plain CSS, organised by feature with comment banners.
 
 **Tokens.** A `:root` block defines custom properties for surfaces (`--bg`, `--surface`, `--sidebar-bg`, `--border`, `--border-soft`), text (`--text`, `--text-2`, `--text-3`), accent (`--accent`, `--accent-h`, `--accent-soft`), radii, and layout constants (`--sidebar-w: 280px`, `--chat-max-w: 860px`, `--t: 140ms ease`). A second group defines aliases — `--text-1`, `--surface-2`, `--accent-2`, `--bg-2`, `--bg-3` — pointing at the primary tokens, because the merge and artifact-tree rules were written against a different naming scheme and the aliases were cheaper than renaming every rule.
 
-**The palette** is warm parchment and terracotta rather than the usual blue-grey: a `#f0ebe2` page, `#fefcf8` sidebar, `#1c1810` text, and a `#c47a55` accent. Dark mode inverts to near-black warm greys with a lifted `#d99269` accent.
+**The palette** is warm off-white and terracotta rather than the usual blue-grey: a `#FAF9F7` page, `#F2F0EC` sidebar, `#FFFFFF` surfaces, `#1A1A18` text, and a `#C2522D` accent. Dark mode inverts to near-black warm greys (`#171614` page, `#1F1E1B` surfaces) with a lifted `#E0714A` accent.
 
 **Dark mode is class-based, not a media query.** The switch is a single block:
 
 ```css
-.app.dark { --bg: #171613; --surface: #1e1c19; /* … */ }
+.app.dark { --bg: #171614; --surface: #1F1E1B; /* … */ }
 ```
 
 `renderApp` writes `className={`app${theme === 'dark' ? ' dark' : ''}`}` on the root element, and every rule underneath reads tokens, so the whole application re-themes from that one class. Using `@media (prefers-color-scheme: dark)` instead would mean the OS setting is authoritative and the in-app toggle could not override it — which is the wrong behaviour here, because the light palette is tuned for reading dense study metadata under bright lab lighting regardless of what the laptop's system theme says. The class approach makes the user's explicit choice win, and persists it to `localStorage['ui:theme']`.
 
-Only three `@media` blocks exist at all, two of them narrow-viewport layout adjustments. A handful of `.app.dark`-prefixed overrides handle cases where a token swap is not enough (message bubbles, tool-call card borders).
+Only two `@media` blocks exist at all, both narrow-viewport layout adjustments in `style.css`. A handful of `.dark`-prefixed overrides handle cases where a token swap is not enough (the user's message bubble, merge validation colors, the sign-in error, the processing chart's job green).
 
 ### `localStorage` keys
 
-Five keys, all UI preference, none of them security-relevant:
+Seven keys, all UI preference or input history, none of them security-relevant:
 
 
-| Key                    | Written by                            | Holds                              |
-| ---------------------- | ------------------------------------- | ---------------------------------- |
-| `ui:theme`             | `app_state.js :: setTheme`            | `'light'` or `'dark'`              |
-| `llm:model`            | `hooks/useModelSelection.js`          | Global default model id            |
-| `model:chat:<chatId>`  | `hooks/useModelSelection.js`          | Per-chat model override            |
-| `collapse:<sectionId>` | `components.js :: CollapsibleSection` | `'1'` / `'0'` open state           |
-| `qiita_tree_view`      | `merge_tree.js :: useTreeView`        | `'tree'` or the indented-list view |
+| Key                      | Written by                                      | Holds                                  |
+| ------------------------ | ----------------------------------------------- | -------------------------------------- |
+| `ui:theme`               | `app_state.js :: setTheme`                      | `'light'` or `'dark'`                  |
+| `llm:model`              | `hooks/useModelSelection.js`                    | Global default model id                |
+| `model:chat:<chatId>`    | `hooks/useModelSelection.js`                    | Per-chat model override                |
+| `collapse:<sectionId>`   | `components.js :: CollapsibleSection`           | `'1'` / `'0'` open state               |
+| `qiita_tree_view`        | `merge_tree.js :: useTreeView`                  | `'tree'` or the indented-list view     |
+| `qe-history:<name>`      | `hooks/useInputHistory.js :: record`            | The last 50 entries sent from that box |
+| `qe-results-panel-width` | `search_results_panel.js :: SearchResultsPanel` | The search-results drawer's width (px) |
 
 
-Every read and write is wrapped in `try/catch`, so private-browsing modes that throw on `localStorage` access degrade to defaults rather than breaking the page. `useModelSelection` also validates the stored id against the known model list before using it, so a model removed from `config.py` does not strand a chat pointing at something the backend will reject.
+Every read and write except `merge_tree.js :: useTreeView`'s is wrapped in `try/catch`, so private-browsing modes that throw on `localStorage` access degrade to defaults rather than breaking the page; the provenance tree is the one exception. `useModelSelection` also validates the stored id against the known model list before using it, so a model removed from `config.py` does not strand a chat pointing at something the backend will reject.
 
 ---
 
@@ -557,8 +589,9 @@ Every read and write is wrapped in `try/catch`, so private-browsing modes that t
 
 Both scopes use the agentic segment renderer. The difference is authorization and tools:
 
-- **Global chat** passes `TOOL_SCHEMAS` — public `search_studies`, `get_study_report`, `pin_study`, and optional deep sample search.
+- **Global chat** passes `TOOL_SCHEMAS` — public `search_studies` (with deep sample search: the global composer sends `deep_search: true`), `get_study_report`, `pin_study` and `search_by_sample`.
 - **Project chat** passes `PROJECT_TOOL_SCHEMAS` — `search_project_studies` (SQLite membership only), `get_project_study_report`, and `pin_study`. The model cannot call public search tools even if it tries.
+- **Both** lists end with the same 13 study tools (`helpers/agent_tool_schemas.py :: STUDY_TOOL_SCHEMAS`): preps, samples, sample metadata, prep graph, artifact files, aggregations, workspaces, `export_table` and `resolve_study`.
 
 Compare the two `streamChat` call sites in `frontend/js/app_state.js :: sendMessage`. Both branches pass `onTokenAgent`, `onAgentStart`, `onSegmentToolCall`, `onSegmentToolResult`, and `onDone`; both `onDone` handlers apply `payload.title` to their chat's cache entry via `applyStreamDone` and, when present, patch the matching sidebar row (`openProject.chats` for project, `globalChats` for global) from the same value.
 
@@ -574,13 +607,14 @@ Stated plainly.
 
 - **There are no frontend tests of any kind.** No unit tests, no component tests, no end-to-end browser tests, no test runner, no `package.json` to hang one off. The backend has a `tests/` tree with unit, e2e, and benchmark suites; the frontend has nothing. Every frontend change is verified by a human opening a browser, which is why `CLAUDE.md` requires running barnacle and walking the golden path before calling a UI change done. This is the single largest gap in the frontend's engineering story.
 - ~~No URL routing.~~ Fixed — see "URL routing" above. Chats and studies are both hash-addressable; chat links remain owner-only (existing session/ownership checks are unchanged), studies are global-scoped and gated only by `is_study_public`.
-- **Four files exceed the repo's 750-line cap** (500 until 2026-10-01) — `style.css` (2021, exempt in practice as a stylesheet), `app_state.js` (1022, TKT-036), `components.js` (875, TKT-038), and `app_render.js` (854, TKT-037). All three JS splits are planned and unstarted.
-- **Runtime transpile cost on every cold load.** Around 6,000 lines through Babel standalone before first paint, with no minification and no caching of the compiled output. TKT-020.
+- **Four files exceed the repo's 750-line cap** (500 until 2026-10-01) — `style.css` (1980, exempt in practice as a stylesheet), `app_state.js` (1052, TKT-036), `components.js` (813, TKT-038), and `app_render.js` (862, TKT-037). All three JS splits are planned and unstarted.
+- **Runtime transpile cost on every cold load.** About 8,400 lines through Babel standalone before first paint, with no minification and no caching of the compiled output. TKT-020.
 - **Manual cache-bust versioning.** A forgotten `?v=` bump ships a fix that the developer sees and users do not.
-- `SamplesReportBubble` **calls hooks after an early return.** `frontend/js/components.js :: SamplesReportBubble` opens with `if (!ui) return null;` and then calls `useState` three times. If a mounted instance ever receives a null `ui` after a non-null one, React throws on the hook-count mismatch. Every current call site guards `ui`, so it does not fire today — but it is a Rules-of-Hooks violation waiting for a fourth call site.
-- **A cancelled stream leaves a permanent spinner.** `sendMessage` aborts any prior in-flight stream before starting a new one. The aborted stream's `AbortError` is swallowed, so its assistant message never receives `applyStreamDone` and keeps `isStreaming: true` until the chat is re-hydrated from the server.
-- **Segment tool results are matched by tool name.** `onSegmentToolResult` marks *every* not-yet-done segment with a matching `name`, so two concurrent calls to the same tool in one turn would both resolve on the first result. Safe while the agent loop is sequential; a latent correctness bug if it ever is not.
-- **Failed pins diverge silently.** `pinStudy` and `unpinStudy` swallow network errors, leaving the optimistic state on screen with no server-side counterpart until the next hydrate.
+- ~~`SamplesReportBubble` calls hooks after an early return.~~ Fixed — `frontend/js/components.js :: SamplesReportBubble` no longer returns early, so its hooks always run in the same order.
+- ~~A cancelled stream leaves a permanent spinner.~~ Fixed — Stop's `AbortError` path runs `_finalizeStreamedMessage`, and the server saves the partial turn; see [`06-streaming-and-chat.md`](06-streaming-and-chat.md#cancellation). The `sending` guard also means a new message can't cancel a running stream.
+- **Segment tool results are matched by name.** `onSegmentToolResult` marks *every* not-yet-done segment with a matching `name`. That is safe because each name carries the full provider call id (`backend/helpers/agent.py :: _execute_tool_call`, `tool_{name}_{call_id}`), so two calls to the same tool never share one (`tests/agent/test_tool_call_ids.py`).
+- ~~Failed pins diverge silently.~~ Fixed — `mutatePin` rolls a failed pin or unpin back and shows the error (see "The no-refresh pattern" above).
+- **No-refresh gaps.** A few sidebar mutations leave a list stale until a reload (TKT-110); see "Where the rule doesn't hold yet" above.
 
 ---
 
