@@ -86,7 +86,7 @@ echo "── Preflight ──"
 
 [[ -n "${QIITA_TEST_EMAIL:-}" && -n "${QIITA_TEST_PASSWORD:-}" ]] || die "QIITA_TEST_EMAIL / QIITA_TEST_PASSWORD are not set — export the classic-Qiita account this suite should run as."
 
-# /api/auth/me is one of only 2 endpoints exempt from the session
+# /api/auth/me is one of only 5 endpoints exempt from the session
 # requirement (helpers/auth_middleware.py PUBLIC_ENDPOINTS) — a cheap up/down probe.
 if ! curl -sf "$BARNACLE_URL/api/auth/me" -o /dev/null --max-time 5; then
     die "Backend not reachable at $BARNACLE_URL. Start it with: bash qiita_explore/start_barnacle.sh"

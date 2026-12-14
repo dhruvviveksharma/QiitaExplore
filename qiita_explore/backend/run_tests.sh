@@ -27,7 +27,7 @@ fail() { echo -e "${RED}✘ $*${NC}"; exit 1; }
 # ── step 1: check backend is up (skip for --unit) ───────────────────────────
 if [[ "$MODE" != "--unit" ]]; then
     echo "Checking barnacle backend at $BARNACLE_URL ..."
-    # /api/auth/me is one of only 2 endpoints exempt from the session
+    # /api/auth/me is one of only 5 endpoints exempt from the session
     # requirement (helpers/auth_middleware.py PUBLIC_ENDPOINTS) — every other
     # route, including /api/systems, 401s without a logged-in session.
     if ! curl -sf "$BARNACLE_URL/api/auth/me" -o /dev/null --max-time 5; then

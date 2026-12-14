@@ -67,7 +67,7 @@ HISTORY_KEEP_VERBATIM_TOKENS      = int(os.getenv("HISTORY_KEEP_VERBATIM_TOKENS"
 CHARS_PER_TOKEN = 3.5
 
 # Agent-level retry on transient LLM errors (429/5xx/connection): attempts
-# and exponential base delay (2s -> 4s -> 8s at the defaults).
+# and exponential base delay (3 attempts, waiting 2s then 4s, at the defaults).
 LLM_RETRY_MAX           = int(os.getenv("LLM_RETRY_MAX", "3"))
 LLM_RETRY_BASE_DELAY_MS = int(os.getenv("LLM_RETRY_BASE_DELAY_MS", "2000"))
 

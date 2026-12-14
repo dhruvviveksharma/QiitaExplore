@@ -81,9 +81,11 @@ def _pinned_per_study_budget(n_inline: int, model: str) -> int:
 
     A flat PINNED_CHARS_PER_STUDY, clamped by what the model can physically
     hold. The clamp is not a second budgeting scheme — it only stops the
-    constant overflowing a small context window: 5 x 60,000 exceeds the entire
-    430,752-char budget of the 131k-token models, which would fail at the API
-    rather than degrade. Above ~200k tokens the clamp never fires.
+    constant overflowing a small context window, which would fail at the API
+    rather than degrade. No configured model is under 200k tokens (672,000
+    chars), so with tools (PINNED_INLINE_STUDIES = 5 inlined) it never fires;
+    it fires in the /pin flow, which inlines every pinned study (up to 10), at
+    8 or more studies on a 200k-token model.
     """
     capacity = int(context_budget_chars(model) * 0.65) // max(1, n_inline)
     return min(PINNED_CHARS_PER_STUDY, capacity)
