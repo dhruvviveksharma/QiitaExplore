@@ -12,54 +12,66 @@ The suite splits into three tiers with sharply different external requirements. 
 
 | Tier | Location | What it covers | Requires | How to run |
 |---|---|---|---|---|
-| **Unit** | `backend/tests/*.py` — 8 test files, 95 test functions | SQLite CRUD, schema and cascade integrity, pin store, auth (crypto, sessions, routes, isolation), merge metadata assembly, one agent generator | Nothing external. No PostgreSQL, no LLM, no conda | `bash run_tests.sh --unit`, or `python3 -m pytest tests/ -m "not e2e"` |
-| **e2e** | `backend/tests/e2e/` — 6 test files, 36 test functions, plus `conftest.py` and `parity_helpers.py` | Search parity, visibility enforcement, pin SSE flow, deep search, agent tool leakage | A **running barnacle backend**, which in turn needs live Qiita PostgreSQL. The `e2e_llm` subset also needs a reachable LLM endpoint and an API key for the judge | `bash run_tests.sh` (deterministic), `--llm` (judge subset), `--all` |
-| **Benchmarks** | `backend/tests/benchmarks/` — 4 standalone scripts | Search latency, cache speedup, concurrency, cache hit rate | Same as e2e: live backend and PostgreSQL | `python search_latency.py` etc., by hand. Not collected by pytest |
+| **Unit** | `backend/tests/` — 53 test files (45 at the top level, 8 in `tests/agent/`), 888 tests | SQLite store and schema, auth (both logins, sealed sign-in, limits, migration), the agent loop, search SQL and relevance, the chat streams and history, aggregations and exports, artifact access, merge metadata | Nothing external. No PostgreSQL, no LLM, no conda | `bash run_tests.sh --unit`, or `python3 -m pytest tests/ -m "not e2e"`. CI runs it on every push and PR to master ([CI](#ci)) |
+| **e2e** | `backend/tests/e2e/` — 10 test files, 62 tests (47 deterministic, 15 `e2e_llm`), plus `conftest.py`, `parity_helpers.py`, `auth_client.py` and `teardown_sweep.py` | Search parity, visibility enforcement, deep search, blocked studies, and user journeys (login, projects, project and global chat, pinning, studies reaching the model's context) | A **running barnacle backend**, which in turn needs live Qiita PostgreSQL, and a classic-Qiita test account. The `e2e_llm` subset also needs a reachable LLM endpoint and an API key for the judge | `bash run_tests.sh` (deterministic), `--llm` (judge subset), `--all`; overnight, `bash qiita_explore/run_full_suite.sh` ([below](#the-overnight-runner)) |
+| **Benchmarks** | `backend/tests/benchmarks/` — 4 standalone scripts | Search latency, cache speedup, concurrency, cache hit rate | A live backend and PostgreSQL, and a session the scripts never obtain (TKT-046) | `python search_latency.py` etc., by hand. Not collected by pytest |
 
 Nothing in any tier requires a conda environment, despite the merge executor shelling out to `conda run` at runtime — see the merge gap below.
 
-Dependencies are thin. `backend/tests/requirements.txt` lists exactly two packages:
+Dependencies are thin. `backend/tests/requirements.txt` lists three packages:
 
 ```
 pytest>=7.0
+pytest-cov>=4.0
 requests>=2.28
 ```
 
-`requests` is only used by the e2e and benchmark tiers. The unit tier additionally leans on packages that are already backend runtime dependencies — `httpx` and Flask itself — so a working backend virtualenv plus these two is sufficient.
+`requests` is only used by the e2e and benchmark tiers, and `pytest-cov` by the CI coverage run. The unit tier additionally leans on packages that are already backend runtime dependencies — `httpx` and Flask itself — so a working backend virtualenv plus these three is sufficient. One environment variable is needed too: `config.py` builds the OpenAI client at import and refuses to without a key, so about ten test modules fail to collect unless `API_KEY` is set. Locally it comes from `qiita_explore/.env`; CI sets a dummy value.
 
 `backend/pytest.ini` declares only two markers, and that is the whole selection mechanism:
 
 - `e2e` — needs a running backend on `:5001` (the ini comment says `:5002`, a stale dev-port reference) and live Qiita Postgres.
 - `e2e_llm` — the subset that goes through the LLM; explicitly documented as flaky and intended for nightly runs.
 
-Coverage configuration lives at the **repository root**, not next to the tests: `/.coveragerc` omits `qiita_db/support_files/**/*` and sets `relative_files = True`. No coverage threshold is enforced and no CI configuration invokes it.
+Coverage configuration lives at the **repository root**, not next to the tests: `/.coveragerc` omits `qiita_db/support_files/**/*` and sets `relative_files = True`. The CI `test` job runs the unit tier with `--cov` against it and writes the report to the job summary. No coverage threshold is enforced.
+
+---
+
+## CI
+
+`.github/workflows/qiita-ci.yml` runs on every push to `master`, on every pull request into `master`, and on demand (`workflow_dispatch`). A new push cancels the branch's stale run. Three jobs:
+
+| Job | What it runs |
+|---|---|
+| `lint` | `ruff==0.16.5` (pinned, so a new ruff release can't fail CI with no code change) on Python 3.11, over `qiita_core`, `qiita_db`, `qiita_explore` and `scripts/qiita*` |
+| `test` | The **unit tier only** on Python 3.9, the barnacle deployment's version: installs `qiita_explore/requirements.txt` plus `backend/tests/requirements.txt`, then, from `qiita_explore/backend`, `python -m pytest tests/ -m "not e2e" --cov=. --cov-config=../../.coveragerc`. `API_KEY=ci-dummy-key` lets `config.py` import; no test calls the LLM |
+| `deploy-guards` | Three tripwires for deployment invariants in `DEPLOYING.md`: `frontend/js/utils.js` keeps the relative `'/api'` fallback and no absolute API base; `frontend/index.html` ships no active `api-base` meta tag (comments stripped first, and the check proves itself against a probe file); `detect_env.sh` still maps `master` → 5001 and every other branch → 5002 |
+
+The e2e tier and the benchmarks do not run in CI: they need a live backend, Qiita's PostgreSQL and a test account, none of which exist on a cloud runner.
 
 ---
 
 ## Unit tests
 
-One line each, in the order a newcomer should read them.
+53 files in `backend/tests/` and `backend/tests/agent/`, grouped by what they guard. File names drop the `.py`.
 
-| File | What it asserts |
-|---|---|
-| `backend/tests/test_crud.py` | Project create / list / get / update / delete, ordering by recency, per-`user_id` isolation, and the `studies_count` rollup |
-| `backend/tests/test_studies.py` | Adding and removing studies from a project, no duplicate rows on repeated add, survival across re-fetch |
-| `backend/tests/test_chats.py` | Project-chat and global-chat CRUD, message append order and roles, global chats isolated per user |
-| `backend/tests/test_api.py` | Schema integrity — expected tables and indexes exist, `PRAGMA foreign_keys` is on, project delete cascades to studies and chats, timestamps are UTC with a `Z` suffix |
-| `backend/tests/test_pin_command.py` | Store-level pinning: idempotent re-pin, the per-chat cap read from `PINNED_STUDIES_PER_CHAT_CAP`, unpin, and project/global scope isolation in both directions |
-| `backend/tests/test_agent_tool_call.py` | `helpers/agent.py :: _execute_tool_call` driven as a raw generator — the two yielded events, the synthetic `tool_{name}_{call_id}` name (full id, see TKT-055-era fix), the timing suffix on `detail`, the `(result_text, consumed_search_slot, failed)` return triple, and that a raising tool yields a failure result with `failed=True` instead of propagating |
-| `backend/tests/test_merge.py` | Artifact dedup preferring `.biom`, `_write_merged_sample_metadata` sample filtering and column union, and post-merge TSV trimming to BIOM sample IDs |
-| `backend/tests/test_auth.py` | Classic-Qiita login (rewritten 2026-10-12): the session store, `resolve_user` (matching by email only, a principal never moved onto a claimed email, 409 for an email that moved between principals, the first-login race), every `POST /api/auth/login` check in order, the per-request re-check against Qiita, CSRF and default-deny, cross-user isolation, and the TKT-042 settings lock. Classic Qiita's account table is faked (`tests/auth_helpers.py`); bcrypt is real |
-| `backend/tests/test_login_limiter.py` | The login limits (progressive delay, known device and its 10-failure cap, per-client block counting failures only, parallel reservations, hashed keys, private and fail-closed storage), email and password rules, the bcrypt compare and its 72-byte boundary, the per-worker bcrypt slot, and the account-read circuit breaker |
-| `backend/tests/test_miint_connect.py` | The qiita-miint login beside classic: the `whoami` client with httpx faked (human accepted, non-human and 401 definitive, everything else transient, the circuit breaker, the per-worker busy slot); `POST /api/auth/connect` (token shape checked before `whoami`, the front checks shared with login, 401/503/502, unusable and padded emails refused, 409 for an email that moved to another principal, busy 503, a failed connect keeps the session, the token never stored); `GET /api/auth/login-url` with and without LoginRocket; one account per email across both logins and different emails kept apart; `QIITA_EXPLORE_LOGIN_METHODS` (each method off, its sessions signed out, a bad value or a missing / plain-HTTP `QIITA_CONTROL_PLANE_URL` failing at import); and sessions per method (qiita-miint and legacy `paste` never re-checked, classic still re-checked, a password change ending the account's qiita-miint sessions too). `whoami` is faked (`tests/auth_helpers.py`) |
-| `backend/tests/test_users_migration.py` | The `users` migration to one account per email (`_migrate_users_to_email_v1`) from both earlier shapes — qiita-miint (production) and classic_v1: emails normalized and kept, a shared email kept by the classic-bound / latest-login row and the rest (and unusable emails) logged, sessions not revoked, both logins reaching migrated accounts — plus crash before `COMMIT`, two workers migrating once, a second boot changing nothing, and the pre-auth table still moved aside |
-| `backend/tests/test_artifact_access.py` | TKT-043: artifact downloads, samples and sample counts only for public artifacts of public studies; stale cached visibility isn't trusted; a private study can't be added to a merge workspace; TKT-105: study detail and the chat tools' graph show only public preps, artifacts and the steps leading to them; raw downloads follow `public_raw_download`; counts, facet and data-type search count only public preps; workspaces store only public preps |
+| Area | Files | What they assert |
+|---|---|---|
+| SQLite store | `test_crud`, `test_studies`, `test_chats`, `test_api`, `test_pin_command`, `test_chat_move`, `test_chat_history_reads`, `test_chat_title` | Project, study and chat CRUD with per-`user_id` isolation; schema, indexes, foreign keys and cascades; the pin store and its cap; moving a chat between scopes or projects; history reads that never decode `ui_payload`; chat titling |
+| Auth | `test_auth`, `test_login_crypto`, `test_login_limiter`, `test_miint_connect`, `test_users_migration` | Both logins, limits, sessions, CSRF and the `users` migration — see [Auth coverage](#auth-coverage--better-than-expected) below. `test_login_crypto` (38 tests) covers sealed sign-in: the key file, the one-time challenge, every way an envelope is refused, and the routes' answers |
+| Data access | `test_artifact_access`, `test_human_reads_access` | TKT-043 / TKT-105: only public artifacts, preps and counts of public studies; stale cached visibility isn't trusted; files that may hold human reads go only to the study's owner, shared users and Qiita admins |
+| The agent | `tests/agent/*` (8 files), `test_agent_tool_call` | The real `stream_agent` loop against scripted fake provider clients: multi-round iteration and forced synthesis (`test_turn_loop`), the search budget, slash-command forcing, retries, context overflow, history compaction, tool-call ids and tool markup; plus `_execute_tool_call` on its own |
+| Search | `test_relevance` (56 tests), `test_search_studies_with_sql` (28), `test_browse_filters`, `test_browse_search_route`, `test_sample_search_caps`, `test_qiita_fetch_samples` | Relevance scoring and PI resolution; the SQL text and parameter list `search_studies_with_sql` hands psycopg2, bind order included (TKT-055); Browse facet filters; what `POST /api/search` hands the planner and when deep search runs; the keyword cap on every JSONB probe; sample lists read by primary key |
+| Chat turns | `test_stream_routes`, `test_durable_turns`, `test_transcript`, `test_context_fit`, `test_context_usage`, `test_pinned_context`, `test_project_scope`, `test_pi_visibility`, `test_turn_log` | Both SSE stream routes end to end against fake providers (event order, persisted segments, the `done` payload, auth and CSRF, `force_tool` rejections); the user row saved first and partial output saved on Stop or error; tool memory replayed across turns; context overflow and the context bar; pinned-context budgeting; project-scoped tools; model-visible study text; the turn log |
+| Study tools | `test_study_tools`, `test_study_samples`, `test_study_prep_routes`, `test_workspace_tools`, `test_export_tools` | The chat's study tools; `helpers/study_samples` SQL and bind order; the prep routes and `/detail`'s per-sample `prep_ids`; the workspace tools; `export_table` and `GET /api/chat-exports/…` |
+| Aggregations and files | `test_aggregations`, `test_aggregation_filters`, `test_aggregation_rows`, `test_aggregation_store`, `test_aggregation_tools`, `test_chat_aggregations`, `test_sample_files`, `test_fastq_manifest` | The `/api/aggregations` routes, the per-(sample, artifact) row model, per-study file filters, grouping and sorting; chats' temporary aggregations; the per-sample file map and its cache; the FASTQ manifest and export rows |
+| Merge | `test_merge` | Artifact dedup preferring `.biom`, `_write_merged_sample_metadata` sample filtering and column union, and post-merge TSV trimming to BIOM sample IDs — see the gap below |
 
 Two structural notes on how the unit tier achieves independence from the outside world.
 
-`test_agent_tool_call.py` installs stub modules for `config`, `helpers.llm_helpers`, and `helpers.agent_tools` into `sys.modules` before importing `helpers.agent`, then restores them on teardown. That is what lets an agent-loop function be tested with no client, no network, and no model.
+`test_agent_tool_call.py` installs stub modules for `config`, `helpers.llm_helpers`, and `helpers.agent_tools` into `sys.modules` before importing `helpers.agent`, then restores them on teardown. That is what lets an agent-loop function be tested with no client, no network, and no model. `tests/agent/` takes the other route: it imports the real `helpers.agent` and swaps only its provider client and tool boundary for the scripted fakes in `tests/agent/fakes.py`.
 
-`test_auth.py` stubs the vendored `qiita_db` / `qiita_core` packages with a fake `TRN` so that `import run` succeeds in a sandbox where the editable install is broken. It also patches `werkzeug.__version__`, which Flask 2.2.5's test client reads and upstream Werkzeug removed.
+`tests/conftest.py :: stub_qiita_db_and_core` stubs the vendored `qiita_db` / `qiita_core` packages with a fake `TRN` so that `import run` succeeds in a sandbox where the editable install is broken. It also patches `werkzeug.__version__`, which Flask 2.2.5's test client reads and upstream Werkzeug removed. The autouse `fresh_db` fixture calls it before every test, so any test module can import `helpers.*` directly.
 
 > **Gap.** Two of the three merge test classes exercise *local reimplementations* of production logic, not the shipped functions. `test_merge.py :: _run_dedup` and `_filter_tsv_to_ids` are hand-copies of the dedup loop in `helpers/qiita_fetch.py` and the TSV filter in `remote_merge.main`. They will keep passing after the originals change. Only `TestWriteMergedSampleMetadata` imports and calls the real function. Rewriting the other two against the shipped code is a contained fix.
 
@@ -73,25 +85,26 @@ This is the most interesting idea in the suite, and it generalises beyond this c
 
 ### The property being defended
 
-[`04-search.md`](04-search.md) establishes that three query planners converge on **one** SQL builder, `search_studies_with_sql`. The browse box reaches it through `llm_query_to_sql`; the agent reaches it through `_collect_terms` and `expand_keyword_variants`. Two entry points, one destination.
+[`04-search.md`](04-search.md) establishes that three query planners converge on **one** SQL builder, `search_studies_with_sql`. The browse box reaches it through `browse_query_to_sql`; the agent reaches it through `_collect_terms` and `expand_keyword_variants`. Two entry points, one destination.
 
 Shared destinations drift. A change to keyword expansion, to the data-type filter, or to the parameter binding order affects both callers — but a developer testing through the browse box sees only half the blast radius. Worse, the two paths can diverge *without* either being wrong on its own terms: the agent's planner might expand a query into terms the browse planner never produces, and a study reachable through one path silently stops being reachable through the other.
 
 The parity tests assert the property directly: **a study that a user can find through `/api/search` must also be findable through chat, and vice versa.**
 
-### `test_search_parity.py`
-
-Five tests over a table of `(query, expected_study_id)` cases, currently one discovery case (`"shotgun metagenomic studies on wild mice"` → `11043`) and one multi-study case (American Gut → `{16057, 2136, 1189}`).
-
-- **2.1** — `/api/search` returns the expected study. Deterministic, no LLM.
-- **2.2** — chat returns it, checked two ways: the chat's own query plan is replayed through `/api/search`, *or* the ID appears in the assistant's text. An LLM judge then confirms the answer actually addresses the query.
-- **2.3** — both paths return it. This is the parity assertion proper.
-- **2.4** — the chat planner's keywords are a superset of the browse planner's. Marked `xfail(strict=False)`: it **documents a relationship rather than enforcing one**, because the model does not reliably echo every input keyword. Honest use of `xfail` — a failure here is information, not a break.
-- **Multi-study** — every required ID appears in the assistant's output.
-
 ### `test_chat_search_consistency.py`
 
-The structural sibling: six tests, **no LLM anywhere**, all assertions over HTTP. Rather than asking a model to produce a plan, it hard-codes keyword lists that simulate planner output (`["wild", "mice", "shotgun", "metagenomic"]`) and pushes them through `/api/search`.
+The discovery tests: four tests over two tables, `DISCOVERY_CASES` of `(query, expected_study_id)` — currently `"shotgun metagenomic studies on wild mice"` → `11043` — and `MULTI_STUDY_CASES` (American Gut → `{16057, 2136, 1189}`). Three of the four are `e2e_llm`.
+
+- **2.1** — `/api/search` returns the expected study. Deterministic, no LLM.
+- **2.2** — chat returns it: the ID is among the study IDs in the chat's tool results, *or* appears in the assistant's text. An LLM judge then confirms the answer actually addresses the query.
+- **2.3** — both paths return it. This is the parity assertion proper.
+- **Multi-study** — every required ID appears in the assistant's output.
+
+There is no keyword-superset test and no `xfail` anywhere in `tests/e2e`.
+
+### `test_search_parity.py`
+
+The structural sibling: seven tests, **no LLM anywhere**, all assertions over HTTP. Rather than asking a model to produce a plan, it hard-codes keyword lists that simulate planner output (`["wild", "mice", "shotgun", "metagenomic"]`) and pushes them through `/api/search`.
 
 Its subject is the **visibility contract**, verified symmetrically across both paths:
 
@@ -99,7 +112,7 @@ Its subject is the **visibility contract**, verified symmetrically across both p
 - Chat-planner keyword searches find the expected study and never return the blocked one.
 - Browse-planner natural-language searches do the same.
 
-That symmetry is the point. The public-visibility constraint is expressed two different ways in the codebase — a `SELECT DISTINCT` with a visibility join in `study_service`, a correlated `WHERE EXISTS` in `qiita_fetch` ([`04-search.md`](04-search.md)) — and this file checks that both formulations exclude the same studies.
+That symmetry is the point. The public-visibility rule is expressed in two places — `helpers/qiita_fetch.py :: is_study_public` behind `/detail`, and the `_PUBLIC_ARTIFACT_EXISTS` filter inside the search SQL ([`04-search.md`](04-search.md)) — and this file checks that both exclude the same study.
 
 Because it avoids the model entirely, it runs in the deterministic tier. It is the parity test you can trust to fail for a real reason.
 
@@ -107,11 +120,11 @@ Because it avoids the model entirely, it runs in the deterministic tier. It is t
 
 Three helpers carry both files:
 
-- **`search_ids(backend_url, query)`** — POST `/api/search`, return a set of integer study IDs. Sets, not lists, because parity is a membership question.
-- **`stream_chat(...)`** — POST to a chat stream endpoint (global or project) and consume SSE by hand, returning a dict with `search_count`, `assistant_text`, `study_ids_mentioned`, `result_study_ids`, `ui_payload`, `step_done_labels`, `pinned_studies`, and `tool_ui_payloads`. It parses agentic events (`segment_tool_result`) and preparatory `step_done` events. Study IDs in prose are recovered with a loose regex — used only as a secondary signal alongside `result_study_ids` from tool payloads.
-- **`llm_judge(question, answer, rubric)`** — asks a model (kimi on NRP by default, Anthropic if a `claude-*` model is named) for a bare YES/NO. **On any exception, or a missing API key, it falls back to a regex over the answer and returns `True`.** That fail-open behaviour keeps a network outage from turning into a wall of red, at the cost of a judge test that can pass without a judge. Know that before trusting a green `--llm` run.
+- **`search_ids(client, query)`** — POST `/api/search` through the signed-in client, return a set of integer study IDs. Sets, not lists, because parity is a membership question.
+- **`stream_chat(client, chat_id, message, …)`** — POST to a chat stream endpoint (global, or project with `project_id=`) and consume SSE by hand, returning a dict with `search_count`, `assistant_text`, `study_ids_mentioned`, `result_study_ids`, `ui_payload`, `step_done_labels`, `step_done_details`, `pinned_studies`, `tool_ui_payloads`, `persisted` and `error`. It parses agentic events (`segment_tool_result`) and preparatory `step_done` events. Study IDs in prose are recovered with a loose regex — used only as a secondary signal alongside `result_study_ids` from tool payloads.
+- **`llm_judge(question, answer, rubric)`** — asks a model (kimi on NRP by default, Anthropic if one of three named `claude-*` models is passed) for a bare YES/NO. **With no API key it returns `True` without asking; on any exception it falls back to a regex over the answer, which passes on words like "found" or "sample".** That fail-open behaviour keeps a network outage from turning into a wall of red, at the cost of a judge test that can pass without a judge. Know that before trusting a green `--llm` run.
 
-> **Auth in the e2e tier.** `tests/e2e/conftest.py` overrides the autouse `fresh_db` fixture with a no-op — correct, since e2e tests never touch the local SQLite store. Its `backend` health check probes the public `GET /api/auth/me`, and its session-scoped `client` fixture logs in once through `POST /api/auth/login` as `QIITA_TEST_EMAIL` / `QIITA_TEST_PASSWORD` (`tests/e2e/auth_client.py :: AuthedClient`, sending `QIITA_TEST_ORIGIN` as the `Origin`), then reuses that cookie and CSRF token. `helpers/auth_middleware.py :: PUBLIC_ENDPOINTS` contains exactly two endpoint names (`api_auth_login`, `api_auth_me`); everything else defaults to deny. Use a test account, not your own: its password sits in the shell environment for the run. The wrong-password e2e test runs only with `QIITA_TEST_ALLOW_FAILED_LOGIN=1`, and only against dev — failed attempts count toward that account's login delay, so never against production.
+> **Auth in the e2e tier.** `tests/e2e/conftest.py` overrides the autouse `fresh_db` fixture with a no-op — correct, since e2e tests never touch the local SQLite store. Its `backend` health check probes the public `GET /api/auth/me`, and its session-scoped `client` fixture logs in once through `POST /api/auth/login` as `QIITA_TEST_EMAIL` / `QIITA_TEST_PASSWORD` (`tests/e2e/auth_client.py :: AuthedClient`, sending `QIITA_TEST_ORIGIN` as the `Origin`), then reuses that cookie and CSRF token. `helpers/auth_middleware.py :: PUBLIC_ENDPOINTS` contains five endpoint names (`api_auth_login`, `api_auth_connect`, `api_auth_login_url`, `api_auth_login_key`, `api_auth_me`); everything else defaults to deny. Use a test account, not your own: its password sits in the shell environment for the run. The wrong-password e2e test runs only with `QIITA_TEST_ALLOW_FAILED_LOGIN=1`, and only against dev — failed attempts count toward that account's login delay, so never against production.
 
 ---
 
@@ -130,7 +143,7 @@ Four scripts in `backend/tests/benchmarks/`, each a plain `python script.py` aga
 
 **These scripts produced TKT-024's measured range.** The "86 ms to 13.5 s" figure cited in [`04-search.md`](04-search.md) came from `search_latency.py` and `concurrent_bench.py` on 2026-07-04, along with the observation that 3 of 15 representative queries exceeded the 10 s timeout outright. They are the evidence behind the diagnosis, not an estimate — which is exactly what benchmarks are for.
 
-> **Gap.** Benchmarks are documentation, not assertions. **Nothing fails if performance regresses.** There is no baseline file, no threshold, no CI invocation — a change that doubles search latency produces no signal until someone re-runs the scripts by hand and remembers what the old numbers were. Recording a committed baseline and adding a pytest wrapper that fails on a large regression would convert four measurement tools into four regression guards. They also hard-code `BASE = "http://localhost:5001"` rather than reading `BARNACLE_URL`, so they cannot be pointed at a remote backend without editing the source, and — like the e2e tier — they call protected endpoints without a session.
+> **Gap.** Benchmarks are documentation, not assertions. **Nothing fails if performance regresses.** There is no baseline file, no threshold, no CI invocation — a change that doubles search latency produces no signal until someone re-runs the scripts by hand and remembers what the old numbers were. Recording a committed baseline and adding a pytest wrapper that fails on a large regression would convert four measurement tools into four regression guards. They also hard-code `BASE = "http://localhost:5001"` rather than reading `BARNACLE_URL`, so they cannot be pointed at a remote backend without editing the source. And unlike the e2e tier, which now logs in, all four still call protected endpoints without a session, so against a current backend every request gets 401 (TKT-046, open). `search_latency.py` is stale in one more way: it counts results under a `studies` key, but `/api/search` answers with `results`, so its per-query counts always read 0.
 
 ---
 
@@ -140,7 +153,7 @@ Four scripts in `backend/tests/benchmarks/`, each a plain `python script.py` aga
 
 ### What the fixture does
 
-Three steps: set `QIITA_EXPERIMENT_DB_PATH` to a `tmp_path` via `monkeypatch.setenv`; delete every `sys.modules` entry whose **name contains the substring** `'store'` or `'sql_store'`; re-import `store.db` and confirm the schema exists.
+Six steps: stub the vendored Qiita packages (`stub_qiita_db_and_core`, above); set `QIITA_EXPERIMENT_DB_PATH` to a `tmp_path` via `monkeypatch.setenv`, and point `config.LIMITER_DB_PATH` at the same temp directory; delete every `sys.modules` entry whose **name contains the substring** `'store'` or `'sql_store'`, plus a named list of helper modules (`helpers.qiita_fetch`, `helpers.agent_tools`, `helpers.study_detail`, `helpers.study_tools`, `helpers.aggregation_tools`, `helpers.workspace_studies`, `helpers.workspace_tools`, `helpers.export_tools`); re-import `store.db` and confirm the schema exists; and patch `helpers/artifact_access.py`'s Qiita reads (`patch_access`) so the human-reads rule sees no locked artifacts and no study rights.
 
 ### Why the re-import is needed at all
 
@@ -178,7 +191,7 @@ The result is a split brain:
 
 This was confirmed on 2026-07-06: a run of `pytest tests/ --ignore=tests/e2e` applied the pending `study_detail_cache` migrations (`prep_metadata_json`, `samples_json`, `total_samples`) to the real local `projects.db`. That instance was harmless — additive columns, no row data touched, verified with a full `sqlite3 .dump` diff — but the same path would let a route-level test *write fixture rows* into a real database.
 
-`test_auth.py` is the only file that currently drives routes, and it works around the leak rather than fixing it: its module-scoped `_app` fixture purges `run`, `routes.*`, and `store*` **before** importing `run`, and sets the env var with a direct `os.environ` assignment. A side effect is visible inside every auth test — the autouse `fresh_db` still runs and points a *fresh* `store.db` at a different temp file, so `TestAuthStore` (direct store imports) and `TestAuthRoutes` (through the app) operate on two different SQLite files in the same test function. Nothing currently depends on them being the same, which is why this has not bitten.
+About a dozen files drive routes, and every one works around the leak rather than fixing it. `test_auth.py` set the pattern: its module-scoped `_app` fixture purges `run`, `routes.*`, and `store*` **before** importing `run`, and sets the env var with a direct `os.environ` assignment. `test_miint_connect`, `test_login_crypto`, `test_stream_routes`, `test_artifact_access`, `test_human_reads_access`, `test_aggregations` (and `test_aggregation_filters`, which reuses its fixture), `test_browse_search_route`, `test_study_prep_routes`, `test_export_tools` and `test_fastq_manifest` copy it, each with its own temp file. A side effect is visible inside every auth test — the autouse `fresh_db` still runs and points a *fresh* `store.db` at a different temp file, so `TestAuthStore` (direct store imports) and `TestAuthRoutes` (through the app) operate on two different SQLite files in the same test function. Nothing currently depends on them being the same, which is why this has not bitten.
 
 ### The fix
 
@@ -209,7 +222,7 @@ This follows from the architecture — the frontend is React via Babel standalon
 
 ### The SSE segment contract has no test — this is the headline
 
-[`06-streaming-and-chat.md`](06-streaming-and-chat.md) documents the dual-authoring hazard: the segment array is built **twice, independently, in two languages**. The server builds it in `routes/global_chat_routes.py` and persists it to `ui_payload`; the client builds it in `app_state.js` and freezes it into `m.ui`. The live view comes from one, the reloaded view from the other. They agree today only because someone checked field by field.
+[`06-streaming-and-chat.md`](06-streaming-and-chat.md) documents the dual-authoring hazard: the segment array is built **twice, independently, in two languages**. The server builds it in `helpers/chat_turn.py :: stream_chat_turn`, which both chat-stream routes share, and persists it to `ui_payload`; the client builds it in `app_state.js` and freezes it into `m.ui`. The live view comes from one, the reloaded view from the other. They agree today only because someone checked field by field.
 
 They are also not semantically identical: the server completes the **first** matching tool segment and breaks; the client's `.map()` completes **every** match. What makes those equivalent is an invariant elsewhere — the synthetic name carries a call-id suffix, so no two live segments share a name. Nothing tests that invariant either.
 
@@ -218,7 +231,7 @@ They are also not semantically identical: the server completes the **first** mat
 A concrete sketch:
 
 1. Record a realistic event sequence from `stream_agent` — an interleaved run of `agent_start`, `token`, `segment_tool_call`, `segment_tool_result`, `token`, `done` — and commit it as a JSON fixture. Capture it once from a live agentic turn via `backend/agent_harness.py`, which consumes the same generator.
-2. Feed the fixture to the server's reducer. Today that logic is inline in the route handler, so the test's first act is to **extract it into a callable** — `build_segments(events) -> list` — which is a refactor worth doing on its own.
+2. Feed the fixture to the server's reducer. Today that logic is inline in `stream_chat_turn`'s event loop, so the test's first act is to **extract it into a callable** — `build_segments(events) -> list` — which is a refactor worth doing on its own.
 3. Feed the same fixture to a Python port of the client's four handlers (`onAgentStart`, `onTokenAgent`, `onSegmentToolCall`, `onSegmentToolResult`) plus `applyStreamDone`. Keep the port short and structurally faithful — including the `.map()`-over-all-matches semantics, so the asymmetry is *represented* rather than smoothed over.
 4. `assert server_segments == client_segments`, deep equality over the whole structure including `args`.
 5. Add a second case with **two open tool segments sharing a name**, and assert the two implementations diverge. That test documents the latent asymmetry and turns green the day someone makes the client `break` on first match.
@@ -231,7 +244,7 @@ TKT-015: the executor shipped to master in dev-only mode, running a local `conda
 
 ### Auth coverage — better than expected
 
-The two logins (2026-10) were written test-first across `test_auth.py`, `test_login_limiter.py`, `test_miint_connect.py`, `test_users_migration.py` and `test_artifact_access.py`, and the paths one would guess are missing are covered:
+The two logins (2026-10) were written test-first across `test_auth.py`, `test_login_limiter.py`, `test_miint_connect.py`, `test_users_migration.py` and `test_artifact_access.py` (sealed sign-in, added later, is `test_login_crypto.py`), and the paths one would guess are missing are covered:
 
 | Path | Covered? |
 |---|---|
@@ -266,12 +279,12 @@ What is **not** covered: `PUBLIC_ENDPOINTS` is not asserted as an exact set, so 
 
 ### Other holes worth naming
 
-- **No test for the parameter binding order in `search_studies_with_sql`.** [`04-search.md`](04-search.md) states plainly that getting `score_params + dt_params + params` wrong produces **no error** — keywords bind into the data-type filter and the query returns confidently wrong results. A pure unit test that builds the SQL and asserts the parameter list's composition needs no database at all.
+- ~~No test for the parameter binding order in `search_studies_with_sql`.~~ Resolved (TKT-055): a wrong order binds one clause's values into another clause's placeholders — confirmed live as a `malformed array literal` error on every keyword + data-type search. `test_search_studies_with_sql.py :: test_params_bind_in_rendered_sql_order` now builds the SQL with the pool mocked and asserts the parameter list follows the order the clauses render in. No database needed.
 - **No test for partial results on sample-search timeout.** The `as_completed` budget in `helpers/sample_search.py` degrades recall rather than failing the request. That a timeout yields fewer studies and not an exception is a behavioural contract nothing checks.
 - ~~No test for the search-tool gating.~~ Resolved: the gate is now a budget of `SEARCH_CALLS_PER_MESSAGE` (5) executed searches, and `tests/agent/test_search_budget.py` covers both halves — the `consumed_search_slot` return (`TestBudgetAccounting`: executed / empty-input / crashed / non-search / past-the-cap short-circuit) and the schema consequence (`TestBudgetInTheLoop`: the search tools are stripped from the schema after the budget is spent, and never burned by an empty-input call).
-- **No test for forced synthesis.** That a loop ending on a tool message triggers a no-tools re-call, so the user never sees an empty turn, is untested.
+- ~~No test for forced synthesis.~~ Resolved: `tests/agent/test_turn_loop.py` drives the real loop against scripted fake providers — `test_max_iters_exhaustion_triggers_forced_synthesis` and its siblings cover the no-tools re-call on both providers, the visible synthesis step, and the fallback text when synthesis comes back empty.
 - **Project chat** has unit tests (`test_project_scope.py`) and deterministic e2e coverage (`test_journey_project_chat.py`, `test_journey_pinning.py` project scope). LLM-judge project-agent tests remain in the `--llm` tier.
-- **No CI.** No workflow file invokes any tier. Every run is manual.
+- **CI runs the unit tier only.** The e2e tier and the benchmarks run only by hand ([CI](#ci)).
 
 ---
 
@@ -291,7 +304,7 @@ bash run_tests.sh --all      # everything
 
 The `--unit` flag is the one to know: it is checked **before** the backend health probe, so it is the only mode that skips the preflight entirely. Every other mode aborts if `curl -sf $BARNACLE_URL/api/auth/me` fails — the public endpoint, so the probe means "backend up", not "logged in".
 
-**What to expect with nothing else running.** All 95 unit tests pass in roughly a second; the README's "~0.3s" predates the auth and merge files. `test_auth.py` includes a `time.sleep(1.2)` for TTL expiry, so over a second of the runtime is deliberate waiting. Nothing requires PostgreSQL, an LLM, or network access. Under bare `pytest tests/` (without `-m "not e2e"`), the e2e directory is collected and each test skips at its `backend` fixture — noisy but harmless.
+**What to expect with nothing else running.** All 888 unit tests pass in under half a minute (26 s on a laptop, 2026-12-14); `tests/README.md` says "~seconds". `test_auth.py` includes a `time.sleep(1.2)` for TTL expiry, so over a second of the runtime is deliberate waiting. Nothing requires PostgreSQL, an LLM, or network access. Under bare `pytest tests/` (without `-m "not e2e"`), the e2e directory is collected and each test skips at its `backend` fixture — noisy but harmless.
 
 **Fixtures available to a new unit test**, all in `backend/tests/conftest.py`:
 
@@ -301,10 +314,32 @@ The `--unit` flag is the one to know: it is checked **before** the backend healt
 | `db_conn` | A raw `sqlite3` connection for direct assertions |
 | `crud` | `store.crud`, imported after the purge |
 | `global_chat_crud` | `store.global_chat_crud`, split out to stay under the 500-line cap |
+| `chat_move` | `store.chat_move`, the cross-scope chat-move module, imported after the purge |
 | `sample_user_id` | `"test_user_001"` |
 | `sample_study` | A study dict with the fields the store expects |
 
-If a new test needs the Flask app, copy `test_auth.py`'s `_app` pattern rather than relying on `fresh_db` — until TKT-041 is fixed, that is the only way to keep route-level writes off the real database.
+Two plain functions in the same file are imported by test modules rather than requested as fixtures: `stub_qiita_db_and_core()` (above) and `patch_access(monkeypatch, **fns)`, which replaces `human_read_artifact_ids`, `has_study_rights` or `viewer_email` in every loaded copy of `helpers/artifact_access.py` — route-test apps keep the helper modules they were imported with, so patching one copy is not enough.
+
+If a new test needs the Flask app, copy `test_auth.py`'s `_app` pattern, as the other route-test files do, rather than relying on `fresh_db` — until TKT-041 is fixed, that is the only way to keep route-level writes off the real database.
+
+### The overnight runner
+
+`qiita_explore/run_full_suite.sh` is the single entry point for a full e2e run against a live backend, meant to be started and left overnight:
+
+```bash
+QIITA_TEST_EMAIL=… QIITA_TEST_PASSWORD=… bash qiita_explore/run_full_suite.sh
+#   --no-llm       deterministic e2e only
+#   --unit         run the unit tier first
+#   --keep         skip the teardown sweep, to inspect leftovers
+#   --model NAME   run LLM-touching turns against one model (QIITA_TEST_MODEL)
+```
+
+1. **Preflight.** Refuses to start without `QIITA_TEST_EMAIL` / `QIITA_TEST_PASSWORD`; probes `GET /api/auth/me` at `BARNACLE_URL` (default `http://localhost:5001`); logs in once through `AuthedClient` to prove the account and `QIITA_TEST_ORIGIN` work; warns, without stopping, when no `OPENAI_API_KEY` / `API_KEY` is set, since `llm_judge` then passes every judge assertion.
+2. **Phase 1** — `pytest tests/e2e -m "e2e and not e2e_llm"`. A failure here is a real regression.
+3. **Phase 2** — `pytest tests/e2e -m "e2e_llm"`, unless `--no-llm`. A failure here may be model variance.
+4. **Teardown.** `tests/e2e/teardown_sweep.py` deletes every project and global chat whose name starts with `E2E-<run id>` (`E2E_RUN_ID`) — a backstop for tests that crashed before their own fixture cleanup.
+
+Everything is mirrored to `qiita_explore/logs/full_suite_<run id>.log`, with a per-phase log beside it and a summary at the end. The script exits non-zero only when Phase 1 fails.
 
 ---
 

@@ -1,10 +1,8 @@
 # Appendix A — API Reference
 
-Complete reference for the QiitaExplore HTTP surface: 76 routes (counted from `@app.route`, 2026-10-12), all under `/api/`.
+Complete reference for the QiitaExplore HTTP surface: 76 routes (counted from `@app.route`, 2026-12-14), all under `/api/`. `grep -n "@app.route" backend/routes/*.py` is the authority.
 
-> **Known gap.** Nine routes added by later PRs are not yet in the tables below: `api_get_study`, `api_study_prep_samples`, `api_study_sample_preps`, `api_update_chat`, `api_update_global_chat`, `api_move_chat_to_project`, `api_move_global_chat_to_project`, `api_remove_chat_from_project` (one function with two routes), and `download_fastq_manifest` (now listed under Artifacts). `grep -n "@app.route" backend/routes/*.py` is the authority.
-
-This appendix is the single source of truth for the HTTP surface. It is derived directly from the seven route modules in `backend/routes/` plus the auth guard in `backend/helpers/auth_middleware.py`. If an endpoint is not listed here, it does not exist; if the behavior described here disagrees with the code, the code is right and this file needs updating.
+This appendix is the single source of truth for the HTTP surface. It is derived directly from the nine route modules in `backend/routes/` plus the auth guard in `backend/helpers/auth_middleware.py`. If an endpoint is not listed here, it does not exist; if the behavior described here disagrees with the code, the code is right and this file needs updating.
 
 ---
 
@@ -12,9 +10,9 @@ This appendix is the single source of truth for the HTTP surface. It is derived 
 
 ### Base path
 
-Every route is registered under `/api/`. The Flask app is constructed in `backend/run.py :: app`, which imports all seven route modules solely for their `@app.route` side effects. There are no non-`/api/` routes and no blueprints — every view function is registered on the bare `app` object.
+Every route is registered under `/api/`. The Flask app is constructed in `backend/run.py :: app`, which imports all nine route modules solely for their `@app.route` side effects. There are no blueprints — every view function is registered on the bare `app` object. The one non-`/api/` route is Flask's built-in `/static/<path:filename>` (endpoint `static`), which `Flask(__name__)` adds on its own; it is not public, so a caller without a session gets **401**, and `backend/` has no `static/` folder for it to serve.
 
-Backend runs under Gunicorn on port 5001 (`qiita_explore/start_barnacle.sh`). CORS is enabled with `supports_credentials=True` against `config.ALLOWED_ORIGINS`.
+Backend runs under Gunicorn (`qiita_explore/start_barnacle.sh`) on port 5001 when the checkout is on `master`, and on 5002 on any other branch (`qiita_explore/detect_env.sh`). CORS is enabled with `supports_credentials=True` against `config.ALLOWED_ORIGINS`.
 
 ### Auth: default-deny
 
@@ -41,7 +39,7 @@ Note that `api_auth_logout` lives under `/api/auth/` but is **not** public — i
 
 `POST /api/auth/login` reads `qiita.qiita_user` once. If classic Qiita's database can't be read (or the per-worker circuit breaker is open), login returns **503** `{"error": "Qiita's user database is unreachable — try again shortly."}`. A wrong password or unknown email returns **401** `{"error": "Incorrect email or password."}`.
 
-`POST /api/auth/connect` calls qiita-miint's `whoami` once. If qiita-miint can't be reached (timeout, connection error, 5xx or any other unexpected answer, or the per-worker circuit breaker is open), connect returns **503** `{"error": "qiita-miint is unreachable — try again shortly."}`; if this worker is already mid-`whoami`, **503** `{"error": "The server is busy — try again in a moment."}` with `Retry-After: 2`. A token qiita-miint rejects returns **401** `{"error": "invalid or unrecognized Qiita token"}`.
+`POST /api/auth/connect` calls qiita-miint's `whoami` once. If qiita-miint can't be reached (timeout, connection error, 5xx or any other unexpected answer, or the per-worker circuit breaker is open), connect returns **503** `{"error": "Qiita-Miint is unreachable — try again shortly."}`; if this worker is already mid-`whoami`, **503** `{"error": "The server is busy — try again in a moment."}` with `Retry-After: 2`. A token qiita-miint rejects returns **401** `{"error": "invalid or unrecognized Qiita token"}`.
 
 Mid-session, on a classic-Qiita session (`source = 'qiita-classic'`) only, `_load_session` re-reads the account when the session's `last_verified_at` is more than 5 minutes old; a failed re-check revokes every session of that account. A qiita-miint session (`qiita-miint`, or production's older `paste`) is never re-checked itself and lasts to its 24-hour ceiling unless that happens. If the database can't be read, the session keeps working for up to 1 hour after its last good check; after that **every** request on that session — public endpoints included — gets **503** with `Retry-After: 30` until Qiita answers again, except `POST /api/auth/logout`, which still revokes it. The session is not revoked by an outage. See [`02-authentication.md`](02-authentication.md#following-qiita-the-re-check).
 
@@ -65,7 +63,7 @@ There is no error code, type, or nested detail field in the general case. A few 
 - `api_auth_connect` answers **409** for an email that moved between qiita-miint accounts; the body is the usual `{"error": …}`.
 - Several merge/validate handlers add a plural `errors` array alongside `error` — see `submit_merge_job`.
 
-Some handlers pass the raw exception text through as `str(e)` (notably `api_study_detail`, `search`, `api_first_studies`, `api_sample_detail`). Treat those strings as diagnostic, not stable.
+Some handlers pass the raw exception text through as `str(e)` (notably `api_study_detail`, `search`, `api_search_facets`, `api_first_studies`, `api_sample_detail`, `get_artifact_samples`). Treat those strings as diagnostic, not stable.
 
 ### SSE
 
@@ -82,7 +80,7 @@ Validation failures (bad `report_study_id`, missing `message`, unknown chat) are
 
 ## Summary table
 
-### Auth — `backend/routes/auth_routes.py` (5)
+### Auth — `backend/routes/auth_routes.py` (6)
 
 | Method | Path | Flask endpoint | Auth | Purpose |
 |---|---|---|---|---|
@@ -95,17 +93,20 @@ Validation failures (bad `report_study_id`, missing `message`, unknown chat) are
 
 Both logins reach the same account for the same email ([`02-authentication.md`](02-authentication.md#one-account-per-email)). Removed 2026-10-12, now **404**: `GET /api/auth/legacy-default`, `POST /api/auth/claim-default`.
 
-### Studies — `backend/routes/study_routes.py` (7)
+### Studies — `backend/routes/study_routes.py` (10)
 
 | Method | Path | Flask endpoint | Auth | Purpose |
 |---|---|---|---|---|
+| GET | `/api/studies/<int:study_id>` | `api_get_study` | session | One public study's header (title, abstract, PI, counts) by id alone |
 | GET | `/api/studies/<int:study_id>/detail` | `api_study_detail` | session | Preps, artifacts, artifact graph, samples |
+| GET | `/api/studies/<int:study_id>/sample-preps` | `api_study_sample_preps` | session | "Group by prep" headers: each public prep's data type and sample count |
+| GET | `/api/studies/<int:study_id>/preps/<prep_id>/samples` | `api_study_prep_samples` | session | One prep's samples (`none` = samples in no prep), fetched when its group is expanded |
 | GET | `/api/studies/<int:study_id>/samples/<path:sample_id>` | `api_sample_detail` | session | All metadata fields for one sample |
 | POST | `/api/search` | `search` | session | Browse search: regex planner, relevance ranking, facet filters |
 | GET | `/api/search/facets` | `api_search_facets` | session | PI / data-type / year-added option lists for the Browse filters |
 | GET | `/api/systems` | `api_systems` | session | Live health probe of every allowed model |
 | GET | `/api/settings` | `api_get_settings` | session | Whether the server has an Anthropic key (read-only; `POST` removed, TKT-042) |
-| GET | `/api/studies/first` | `api_first_studies` | session | First N public studies for the browse grid |
+| GET | `/api/studies/first` | `api_first_studies` | session | First N public GOLD studies for the browse grid |
 
 ### Projects — `backend/routes/project_routes.py` (8)
 
@@ -113,32 +114,37 @@ Both logins reach the same account for the same email ([`02-authentication.md`](
 |---|---|---|---|---|
 | GET | `/api/projects` | `api_list_projects` | session | List the caller's projects |
 | POST | `/api/projects` | `api_create_project` | session | Create a project |
-| GET | `/api/projects/<project_id>` | `api_get_project` | session | One project with its studies |
+| GET | `/api/projects/<project_id>` | `api_get_project` | session | One project with its studies and chats |
 | DELETE | `/api/projects/<project_id>` | `api_delete_project` | session | Delete a project |
 | POST | `/api/projects/<project_id>/studies` | `api_add_study` | session | Add a study, enrich in background |
 | POST | `/api/projects/<project_id>/studies/enrich-all` | `api_enrich_all_studies` | session | Re-enrich every study in a project |
 | DELETE | `/api/projects/<project_id>/studies/<int:study_id>` | `api_remove_study` | session | Remove a study from a project |
 | POST | `/api/projects/<project_id>/preload` | `api_project_preload` | session | Warm the full-samples cache |
 
-### Project chats — `backend/routes/chat_routes.py` (6)
+### Project chats — `backend/routes/chat_routes.py` (9)
 
 | Method | Path | Flask endpoint | Auth | Purpose |
 |---|---|---|---|---|
 | POST | `/api/projects/<project_id>/chats` | `api_create_chat` | session | Create a chat, optionally answering a first message |
 | GET | `/api/projects/<project_id>/chats/<chat_id>` | `api_get_chat` | session | One chat with messages |
+| PATCH | `/api/projects/<project_id>/chats/<chat_id>` | `api_update_chat` | session | Rename, pin or archive a chat |
 | DELETE | `/api/projects/<project_id>/chats/<chat_id>` | `api_delete_chat` | session | Delete a chat |
+| POST | `/api/projects/<project_id>/chats/<chat_id>/move-to-project` | `api_move_chat_to_project` | session | Move a chat to another of the caller's projects |
+| POST | `/api/projects/<project_id>/chats/<chat_id>/remove-from-project` | `api_remove_chat_from_project` | session | Move a project chat out to the global chats |
 | POST | `/api/projects/<project_id>/chats/<chat_id>/message/stream` | `api_chat_message_stream` | session | **SSE** project chat turn |
 | POST | `/api/projects/<project_id>/chats/<chat_id>/pinned/<int:study_id>` | `api_pin_project_chat_study` | session | Pin a study to a project chat |
 | DELETE | `/api/projects/<project_id>/chats/<chat_id>/pinned/<int:study_id>` | `api_unpin_project_chat_study` | session | Unpin a study |
 
-### Global chats — `backend/routes/global_chat_routes.py` (7)
+### Global chats — `backend/routes/global_chat_routes.py` (9)
 
 | Method | Path | Flask endpoint | Auth | Purpose |
 |---|---|---|---|---|
 | GET | `/api/global-chats` | `api_list_global_chats` | session | List global chats |
 | POST | `/api/global-chats` | `api_create_global_chat` | session | Create a global chat |
 | GET | `/api/global-chats/<chat_id>` | `api_get_global_chat` | session | One global chat with messages |
+| PATCH | `/api/global-chats/<chat_id>` | `api_update_global_chat` | session | Rename, pin or archive a global chat |
 | DELETE | `/api/global-chats/<chat_id>` | `api_delete_global_chat` | session | Delete a global chat |
+| POST | `/api/global-chats/<chat_id>/move-to-project` | `api_move_global_chat_to_project` | session | Move a global chat into a project |
 | POST | `/api/global-chats/<chat_id>/message/stream` | `api_global_chat_message_stream` | session | **SSE** global chat turn (agentic) |
 | POST | `/api/global-chats/<chat_id>/pinned/<int:study_id>` | `api_pin_global_chat_study` | session | Pin a study to a global chat |
 | DELETE | `/api/global-chats/<chat_id>/pinned/<int:study_id>` | `api_unpin_global_chat_study` | session | Unpin a study |
@@ -174,7 +180,7 @@ Every artifact route serves **public artifacts of public studies only** (TKT-043
 | GET | `/api/artifacts/<int:artifact_id>/fastq-manifest` | `download_fastq_manifest` | session | QIIME 2 manifest (TSV) of a public artifact's per-sample FASTQ paths |
 | GET | `/api/merge-jobs/<job_id>/download` | `download_merge_result` | session | Download a finished merge tarball |
 
-### Aggregations — `backend/routes/aggregation_routes.py` (11)
+### Aggregations — `backend/routes/aggregation_routes.py` (14)
 
 | Method | Path | Flask endpoint | Auth | Purpose |
 |---|---|---|---|---|
@@ -197,7 +203,7 @@ Every artifact route serves **public artifacts of public studies only** (TKT-043
 
 | Method | Path | Flask endpoint | Auth | Purpose |
 |---|---|---|---|---|
-| GET | `/api/chat-exports/<export_id>.<ext>` | `download_chat_export` | session (owner only) | A CSV / TSV made by the chat's `export_table` tool (`ext` is `csv` or `tsv`; either works for any export). `samples` / `files` exports are rebuilt from Qiita at each download; **404** for an unknown export, another user's, or a study no longer public |
+| GET | `/api/chat-exports/<export_id>.<ext>` | `download_chat_export` | session (owner only) | A CSV / TSV made by the chat's `export_table` tool (`ext` is `csv` or `tsv`; either works for any export). `samples` / `files` exports are rebuilt from Qiita at each download; **404** for an unknown export, another user's, or a study no longer public; **500** `{"error": "Could not build the export"}` when rebuilding it fails (the exception is logged, not returned) |
 
 ---
 
@@ -239,7 +245,7 @@ Behavior, in order — the first failing check answers:
 6. **Limits** (`helpers/login_limiter.py`): a blocked email or client → **429** `{"error": "Too many attempts — try again in N minutes.", "retry_after": <seconds>}` with a `Retry-After` header. A valid known-device cookie for this account skips both (up to 10 attempts in a row without a success). Limiter storage unusable → **503**.
 7. **Account and password.** Unknown email or wrong password → **401** with the same text as step 5 (an unknown email still costs one bcrypt check). Qiita's database unreachable or circuit open → **503** `{"error": "Qiita's user database is unreachable — try again shortly."}`. This worker already busy with a bcrypt check → **503** `{"error": "The server is busy — try again in a moment."}` with `Retry-After: 2`.
 8. **Unverified** account (level id 5), after the correct password → **403** `{"error": "Verify your email on Qiita first.", "unverified": true}`. No session.
-9. **Success.** Clears this email's attempt counter (and takes this attempt back off the client's failure count), purges expired sessions, finds or creates the account for the email and refreshes its level (`store/auth_store.py :: resolve_user(email, level=…)` — one account per email, shared with qiita-miint), and creates the session. If a valid session cookie was already present, the prior session is revoked in the same transaction.
+9. **Success.** Clears this email's attempt counter (and takes this attempt back off the client's failure count), finds or creates the account for the email and refreshes its level (`store/auth_store.py :: resolve_user(email, level=…)` — one account per email, shared with qiita-miint), purges expired sessions, and creates the session. If a valid session cookie was already present, the prior session is revoked in the same transaction.
 
 On success, sets the session cookie — `__Host-qe_sid` (or `qe_sid` when `QIITA_EXPLORE_COOKIE_SECURE` is off): `HttpOnly`, `SameSite=Lax`, `Secure` per config, `path=/`, no `Domain`, `max_age = AUTH_SESSION_ABSOLUTE_TTL_SECONDS`. Unless the browser already holds a valid known-device cookie for this account, it also sets one — `__Host-qe_dev` (or `qe_dev`), same attributes, 30 days. Returns:
 
@@ -274,11 +280,11 @@ The envelope seals `{"token": "qk_…"}`. The secret travels sealed: the browser
 Behavior, in order — the first failing check answers:
 
 1–4b. **The same front checks as `api_auth_login`** (same code): body over 8 KB → **413**; not JSON → **415**; `Origin` / `Sec-Fetch-Site` not allowed → **403**, or **503** with no origin configured; bounded read, not a JSON object → **413** / **415**; the sealed envelope (a plain `token` field → **400**; expired → **409**; invalid or replayed → **400**).
-5. **Token shape.** Not a string matching `qk_[A-Za-z0-9_-]{30,128}` once stripped → **401** `{"error": "That isn't a qiita-miint access token (qk_…)."}`. `whoami` is not called.
-6. **`whoami`** (`helpers/qiita_client.py`, `GET <QIITA_CONTROL_PLANE_URL>/api/v1/auth/whoami`, Bearer token, `QIITA_WHOAMI_TIMEOUT_SECONDS`, default 3 s): a `401`, or a `200` for a non-human (anonymous or service) principal → **401** `{"error": "invalid or unrecognized Qiita token"}`. A timeout, connection error, 5xx, other status or non-JSON body — or the per-worker circuit breaker open (3 transient failures → 30 s without calling) → **503** `{"error": "qiita-miint is unreachable — try again shortly."}`. One call per worker at a time: waiting over 0.5 s for it → **503** `{"error": "The server is busy — try again in a moment."}` with `Retry-After: 2`.
+5. **Token shape.** Not a string matching `qk_[A-Za-z0-9_-]{30,128}` once stripped → **401** `{"error": "That isn't a Qiita-Miint access token (qk_…)."}`. `whoami` is not called.
+6. **`whoami`** (`helpers/qiita_client.py`, `GET <QIITA_CONTROL_PLANE_URL>/api/v1/auth/whoami`, Bearer token, `QIITA_WHOAMI_TIMEOUT_SECONDS`, default 3 s): a `401`, or a `200` for a non-human (anonymous or service) principal → **401** `{"error": "invalid or unrecognized Qiita token"}`. A timeout, connection error, 5xx, other status or non-JSON body — or the per-worker circuit breaker open (3 transient failures → 30 s without calling) → **503** `{"error": "Qiita-Miint is unreachable — try again shortly."}`. One call per worker at a time: waiting over 0.5 s for it → **503** `{"error": "The server is busy — try again in a moment."}` with `Retry-After: 2`.
 7. **Principal.** `principal_idx` not an integer → **502** `{"error": "unexpected identity response from Qiita"}`.
-8. **Email.** The reported email must pass the same rule as classic login (`helpers/emails.py :: normalize_email`) and carry no leading or trailing whitespace, else **401** `{"error": "This qiita-miint account's email can't be used to sign in here."}`.
-9. **Principal still matches.** The email's account (`resolve_user(email, principal_idx=…)` — the same account a classic login with that email reaches) already has a *different* qiita-miint principal recorded → **409** `{"error": "This email's QiitaExplore account belongs to a different qiita-miint account. Sign in with classic Qiita instead."}`. The address moved between qiita-miint accounts; refusing stops the new holder inheriting the first person's data.
+8. **Email.** The reported email must pass the same rule as classic login (`helpers/emails.py :: normalize_email`) and carry no leading or trailing whitespace, else **401** `{"error": "This Qiita-Miint account's email can't be used to sign in here."}`.
+9. **Principal still matches.** The email's account (`resolve_user(email, principal_idx=…)` — the same account a classic login with that email reaches) already has a *different* qiita-miint principal recorded → **409** `{"error": "This email's QiitaExplore account belongs to a different Qiita-Miint account. Sign in with classic Qiita instead."}`. The address moved between qiita-miint accounts; refusing stops the new holder inheriting the first person's data.
 10. **Success.** Records the principal on the account if it has none and no other account holds it (or creates the account), purges expired sessions, and creates a session with `source = 'qiita-miint'` and no `password_fp`. If a valid session cookie was already present, the prior session is revoked in the same transaction. A failed connect leaves it untouched.
 
 No login limits apply (a token can't be guessed). On success, sets the session cookie exactly as `api_auth_login` does (no known-device cookie) and returns the same shape:
@@ -311,6 +317,10 @@ Revokes the session row if present and deletes the cookie. Returns `{"ok": true}
 
 ## Studies
 
+### api_get_study
+
+`GET /api/studies/<int:study_id>` — session. One study's header by id alone, with no project or search context: the same row the Browse grid shows (`study_title`, `study_abstract`, `study_alias`, PI and lab-person fields, `num_samples`, `data_types`, `num_preps`, `year`, `is_gold`), read through `search_studies_with_sql(custom_sql_where="s.study_id = %s", limit=1)`. **404** `{"error": "Study not found or not public"}` when `is_study_public` is false, and **404** `{"error": "Study not found"}` if the search returns no row. (`backend/routes/study_routes.py :: api_get_study`)
+
 ### api_study_detail
 
 `GET /api/studies/<int:study_id>/detail` — session.
@@ -334,11 +344,29 @@ A fifth step populates `samples_context` (the LLM context text) when absent. The
 }
 ```
 
+Each sample also carries `prep_ids`, the public preps it belongs to (`helpers/study_samples.py :: prep_membership`). It is not part of the cached `samples_json`: it is read fresh on every call (`helpers/study_detail.py :: get_study_detail`).
+
 **Only what Qiita shows a non-owner** (TKT-043, TKT-105): `preps` holds the preps with a public artifact, `artifacts` and `artifact_graph` the public artifacts, and the graph's job nodes only the steps that lead to one. A kept node whose parent was left out has `parent_node_id` `null`. Visibility is read live (`qiita_fetch.py :: public_artifact_ids`, `public_prep_ids`), not from the cache.
 
 `cached` reflects only whether the **preps/artifacts** stage hit — the other stages can still have missed and re-fetched. Samples are capped at 200 regardless of `total_samples`.
 
 `backend/routes/study_routes.py :: api_study_detail`
+
+### api_study_sample_preps
+
+`GET /api/studies/<int:study_id>/sample-preps` — session. The group headers for the study card's "Group by prep": `{"groups": [{"prep_id", "data_type", "num_samples"}, ...]}`, one per prep with a public artifact, ascending by prep id, then a `{"prep_id": null, "data_type": null, "num_samples": n}` entry for the study's samples in no such prep (left out when there are none). Built from `helpers/study_samples.py :: prep_groups`, which reads prep membership through `prep_membership` — only public preps, checked live (TKT-105). **404** `{"error": "Study not found or not public"}` for a non-public study. (`backend/routes/study_routes.py :: api_study_sample_preps`)
+
+### api_study_prep_samples
+
+`GET /api/studies/<int:study_id>/preps/<prep_id>/samples?limit=500` — session. One group's samples, fetched when the group is expanded. `prep_id` is an integer, or `none` for the samples in no public prep; `limit` is clamped to 1–500 (default 500). Returns:
+
+```json
+{ "prep_id": 1134, "total": 812, "limit": 500,
+  "samples": [{ "sample_id": "…", "anonymized_name": "…", "collection_timestamp": "…",
+                "env_package": "…", "prep_ids": [1134] }] }
+```
+
+Samples are in sample-id order, the first `limit` of `total` (`helpers/study_samples.py :: fetch_prep_samples`). **404** for a non-public study; **400** `{"error": "Invalid prep id or limit"}` when `prep_id` isn't an integer or `none`, or `limit` isn't an integer. (`backend/routes/study_routes.py :: api_study_prep_samples`)
 
 ### api_sample_detail
 
@@ -359,7 +387,7 @@ Request (`filters` and every key inside it are optional; `{"query": q}` alone st
   "filters": { "pis": ["Rob Knight"], "data_types": ["16S"], "year_min": 2012, "year_max": 2020 } }
 ```
 
-Empty `query` **with no filters** → **400** `{"error": "Query is required"}`. Empty `query` with filters is filter-only browsing (LIMIT 120, ordered by sample count). A non-integer `year_min`/`year_max` → **400**. `pis` is capped at 50 names, `data_types` at 20; an inverted year range is swapped.
+An optional `tags` list of strings (e.g. `["GOLD"]`) is merged, deduplicated, into the tags the planner detects in the query text ("gold studies"), and passed to `search_studies_with_sql(tags=...)`; the Browse UI does not send it. Empty `query` **with no filters** → **400** `{"error": "Query is required"}`. Empty `query` with filters is filter-only browsing (LIMIT 120, ordered by sample count). A non-integer `year_min`/`year_max` → **400**. `pis` is capped at 50 names, `data_types` at 20; an inverted year range is swapped.
 
 Behavior:
 
@@ -412,7 +440,7 @@ For every model in `ALLOWED_MODELS`, `_probe_model` issues a real one-token comp
 Results are merged with `MODEL_METADATA` and sorted with `tier == "main"` models first, then alphabetically. Returns a JSON **array**, not an object:
 
 ```json
-[ { "name": "qwen3", "status": "ok", "latency_ms": 412, "tier": "main" } ]
+[ { "name": "minimax-m2", "status": "ok", "latency_ms": 412, "provider": "nrp", "tier": "evaluating", "...": "..." } ]
 ```
 
 Because this fans out a live request per model on every call, it is a page-load-sensitive endpoint.
@@ -431,7 +459,7 @@ Returns `{"anthropic_key_set": <bool>}`: true when a key is stored in the `meta`
 
 `GET /api/studies/first?limit=20` — session.
 
-Backs the initial browse grid. Returns `{"results": [], "count": N, "limit": N}`. The reported `limit` is clamped to 1–100 and falls back to 20 for non-numeric input, but note the clamp is applied to the **echoed** value; `first_studies(limit=limit)` receives the raw argument. **500** with `str(e)` on failure. (`backend/routes/study_routes.py :: api_first_studies`)
+Backs the initial browse grid. Returns `{"results": [], "count": N, "limit": N}`: public studies tagged **GOLD** in `qiita.per_study_tags`, ordered by `study_id`, each row the study header plus `is_gold: true` (`helpers/qiita_fetch.py :: first_studies`). Both the route's echoed `limit` and `first_studies` clamp it to 1–100 and fall back to 20 for non-numeric input; they differ only for a negative number, which the echo reports as 20 while the query uses 1. **500** with `str(e)` on failure. (`backend/routes/study_routes.py :: api_first_studies`)
 
 ---
 
@@ -443,23 +471,23 @@ Backs the initial browse grid. Returns `{"results": [], "count": N, "limit": N}`
 
 ### api_create_project
 
-`POST /api/projects` — session + CSRF. Body `{"name": "..."}`; blank or missing becomes `"Untitled"`. Returns the created project object, or **500** `{"error": "Failed to create project"}`. (`backend/routes/project_routes.py :: api_create_project`)
+`POST /api/projects` — session + CSRF. Body `{"name": "..."}`; blank or missing becomes `"Untitled"`. Returns the created project object, or **500** `{"error": "Failed to create workspace"}`. (`backend/routes/project_routes.py :: api_create_project`)
 
 ### api_get_project
 
-`GET /api/projects/<project_id>` — session. Returns the project with its `studies` array. **404** if the project does not exist *or* is owned by another user — `get_project` is owner-scoped with no cross-user fallback. (`backend/routes/project_routes.py :: api_get_project`)
+`GET /api/projects/<project_id>[?include_archived=1]` — session. Returns the project with its `studies` array and its `chats`, each chat with its `messages`; archived chats are left out unless `include_archived` is `1` or `true` (`backend/store/crud.py :: get_project`). **404** if the project does not exist *or* is owned by another user — `get_project` is owner-scoped with no cross-user fallback. (`backend/routes/project_routes.py :: api_get_project`)
 
 ### api_delete_project
 
-`DELETE /api/projects/<project_id>` — session + CSRF. Returns `{"ok": true}` unconditionally; deleting an unknown or unowned project is a silent no-op reported as success. (`backend/routes/project_routes.py :: api_delete_project`)
+`DELETE /api/projects/<project_id>` — session + CSRF. Returns `{"ok": true}` unconditionally; deleting an unknown or unowned project is a silent no-op reported as success. The project's studies and chats go by cascade, and its chats' temporary aggregations and chat exports are deleted with them (`backend/store/crud.py :: delete_project`). (`backend/routes/project_routes.py :: api_delete_project`)
 
 ### api_add_study
 
 `POST /api/projects/<project_id>/studies` — session + CSRF.
 
-Body `{"study": {"study_id": 10317, ...}}`. Missing `study` or `study_id` → **400**. A non-public study → **403** `{"error": "Study is not public and cannot be added"}`. Unknown project → **404**.
+Body `{"study": {"study_id": 10317, ...}}`. Missing `study` or `study_id` → **400**. A non-public study → **403** `{"error": "Study is not public and cannot be added"}`. Unknown project → **404**. A project that already holds 20 studies (`store/crud.py :: PROJECT_STUDIES_CAP`) → **400** `{"error": "Workspace has reached the maximum of 20 studies"}`.
 
-Returns the updated project immediately, then submits `_enrich_study_in_project` to the shared background executor. This is what the no-refresh sidebar pattern consumes: the response body carries the new state, so the client patches React state rather than re-fetching. (`backend/routes/project_routes.py :: api_add_study`)
+Returns the updated project immediately, then submits `helpers/workspace_studies.py :: enrich_study_in_project` to the shared background executor. This is what the no-refresh sidebar pattern consumes: the response body carries the new state, so the client patches React state rather than re-fetching. (`backend/routes/project_routes.py :: api_add_study`)
 
 ### api_enrich_all_studies
 
@@ -467,14 +495,14 @@ Returns the updated project immediately, then submits `_enrich_study_in_project`
 
 Re-fetches sample counts and prep detail for every study in a project. Unlike `api_add_study`, this endpoint **blocks** until the background work finishes.
 
-No request body. **404** if the project is not found or not owned. For each study with a non-null `study_id`, `_enrich_study_in_project` is submitted to `_bg_executor`, then every future is awaited with `f.result(timeout=30)` in a loop, with exceptions swallowed per future.
+No request body. **404** if the project is not found or not owned. For each study with a non-null `study_id`, `enrich_study_in_project` is submitted to `_bg_executor`, then every future is awaited with `f.result(timeout=30)` in a loop, with exceptions swallowed per future.
 
 Two consequences worth knowing before calling it from the UI:
 
 - The executor has 4 workers, and the timeouts are sequential rather than shared. A project of N studies can therefore block substantially longer than 30 seconds in aggregate.
 - A future that times out is swallowed, so the enrichment may still be running in the background when the response returns. The `updated` count reports futures **submitted**, not enrichments that succeeded.
 
-Per study, `_enrich_study_in_project` counts `qiita.study_sample` rows, resolves preps from the detail cache or Qiita, derives `data_types` as a sorted comma-joined string, writes `num_samples` / `num_preps` / `preps_json` back to `project_studies`, then populates `samples_context` if absent. Both cache steps are wrapped in bare `except Exception: pass`.
+Per study, `helpers/workspace_studies.py :: enrich_study_in_project` counts `qiita.study_sample` rows, resolves preps from the detail cache or Qiita and keeps only the public ones (TKT-105), derives `data_types` as a sorted comma-joined string, writes `num_samples` / `num_preps` / `preps_json` back to `project_studies`, then populates `samples_context` if absent. Both cache steps are wrapped in bare `except Exception: pass`.
 
 Response:
 
@@ -488,7 +516,7 @@ Response:
 
 ### api_remove_study
 
-`DELETE /api/projects/<project_id>/studies/<int:study_id>` — session + CSRF. Returns the updated project, or **404** if `remove_study_from_project` returns `None`. (`backend/routes/project_routes.py :: api_remove_study`)
+`DELETE /api/projects/<project_id>/studies/<int:study_id>` — session + CSRF. Returns the updated project, or **404** if `remove_study_from_project` returns `None`. Removing the study also unpins it from every chat in the project (`backend/store/crud.py :: remove_study_from_project`). (`backend/routes/project_routes.py :: api_remove_study`)
 
 ### api_project_preload
 
@@ -508,9 +536,21 @@ Response:
 
 `GET /api/projects/<project_id>/chats/<chat_id>` — session. Returns the chat with `messages` and `pinned_studies`. **404** if not found for this user. (`backend/routes/chat_routes.py :: api_get_chat`)
 
+### api_update_chat
+
+`PATCH /api/projects/<project_id>/chats/<chat_id>` — session + CSRF. Body: any of `{"title": "...", "pinned": true, "archived": false}`. None of the three → **400** `{"error": "title, pinned, or archived is required"}`; a `title` that isn't a non-empty string → **400** `{"error": "title must be a non-empty string"}`. The fields sent are applied one after another — title (cut to 60 characters), then pinned, then archived, each setting or clearing its `pinned_at` / `archived_at` — and each is owner-scoped: a miss → **404** `{"error": "Chat not found"}`. Returns `{"chat_id", …}` plus only the fields sent, as stored: `title`, `is_pinned`, `is_archived`. (`backend/routes/chat_routes.py :: api_update_chat`)
+
 ### api_delete_chat
 
 `DELETE /api/projects/<project_id>/chats/<chat_id>` — session + CSRF. Returns `{"ok": true}` unconditionally. (`backend/routes/chat_routes.py :: api_delete_chat`)
+
+### api_move_chat_to_project
+
+`POST /api/projects/<project_id>/chats/<chat_id>/move-to-project` — session + CSRF. Body `{"project_id": "<target>"}`; missing → **400** `{"error": "project_id is required"}`. A single owner-scoped `UPDATE` re-points the chat at the target project; its messages, pins, aggregation and exports are keyed by the chat's id, so they come along untouched. **404** `{"error": "Chat or target workspace not found"}` when either the chat (in the source project) or the target project isn't the caller's. Returns the moved chat, as `api_get_chat` would. A pinned study that isn't in the target project stays pinned but stops showing, since project-scope pin reads are filtered by the chat's current project (`backend/store/chat_move.py :: move_chat_to_project`). (`backend/routes/chat_routes.py :: api_move_chat_to_project`)
+
+### api_remove_chat_from_project
+
+`POST /api/projects/<project_id>/chats/<chat_id>/remove-from-project` — session + CSRF. No body. Moves a project chat out to the global chats in one SQLite transaction, keeping its `chat_id`: inserts the global chat row (title, pin and archive state carried over), copies every message with its `ui_payload`, re-scopes its pinned studies, temporary aggregation and chat exports, then deletes the project chat and its messages (`backend/store/chat_move.py :: move_project_chat_to_global`). The copy leaves out each message's `model_transcript` and the chat's compaction state and context usage, so the moved chat loses its replayable tool exchanges and starts compaction over (TKT-111). **404** `{"error": "Chat not found"}`. Returns the new global chat, as `api_get_global_chat` would. (`backend/routes/chat_routes.py :: api_remove_chat_from_project`)
 
 ### api_chat_message_stream
 
@@ -519,21 +559,21 @@ Response:
 One of the two streaming endpoints. Request:
 
 ```json
-{ "message": "compare the two 16S studies", "model": "qwen3",
+{ "message": "compare the two 16S studies", "model": "minimax-m2",
   "report_study_id": null, "pin_study_ids": null }
 ```
 
 `content` is accepted as an alias for `message`. Parsed by `backend/helpers/request_utils.py :: parse_chat_stream_body`, which returns **400** for a non-integer `report_study_id`, a `pin_study_ids` that is not a list of integers, or an empty message. **404** if the chat is not found. All of these precede the stream.
 
-The generator opens with a keepalive and then takes exactly one of three branches:
+The route then hands the turn to `backend/helpers/chat_turn.py :: stream_chat_turn`, the generator both chat streams share, passing in the project's own pieces as callables: `build_context`, `report_guard` and `persist`. The generator opens with a keepalive and then takes exactly one of three branches:
 
-**Pin branch** (`pin_study_ids` present) — delegates to `stream_pin_flow` with `SCOPE_PROJECT`, which emits `step_start`/`step_done` for `pin_studies` and `deep_context`, then `llm_generate` plus `token` events. Terminates with `done` carrying `pinned_studies` and returns early.
+**Pin branch** (`pin_study_ids` present) — delegates to `stream_pin_flow` with `SCOPE_PROJECT`, which emits `step_start`/`step_done` for `pin_studies` and `deep_context`, then `llm_generate` plus `token` events. Terminates with `done` carrying the full `pinned_studies` list and `pinned_study_meta`, and returns early.
 
-**Report branch** (`report_study_id` present) — rejects studies not in current `project_studies` membership with `step_start`/`step_done` and a streamed `token` refusal (no `ui` event). Member studies delegate to `stream_samples_report` as before.
+**Report branch** (`report_study_id` present) — the route's `report_guard` rejects studies not in the project's current membership with `step_start`/`step_done` and a streamed `token` refusal (no `ui` event). Member studies delegate to `stream_samples_report`.
 
-**Normal branch** — emits `build_context`, builds project study context, merges detected/pinned study ids for deep context, then delegates to `stream_agent` with `PROJECT_TOOL_SCHEMAS` and `PROJECT_CHAT_SYSTEM_PROMPT`. Agent events (`agent_start`, `segment_*`, `token`) are accumulated into `agent_segments` for persistence. Agent turns include filtered `pinned_studies` and `pinned_study_meta` in `done`.
+**Normal branch** — saves the user's message first, then runs the route's `build_context`: emits `build_context`, builds project study context, and merges detected/pinned study ids for deep context (a `deep_context` step). It replays the chat's stored turns, compacting older ones with the model when they no longer fit (a `compaction` step), then delegates to `stream_agent` with `PROJECT_TOOL_SCHEMAS` and `PROJECT_CHAT_SYSTEM_PROMPT`. Agent events (`agent_start`, `segment_*`, `token`) are forwarded and accumulated into segments for persistence, as described under [the global stream](#api_global_chat_message_stream); the agent's own `step_start` / `step_done` (retries, forced synthesis) and `context_usage` events are forwarded too.
 
-All branches converge on persisting the joined assistant text and emitting `done` with `persisted: true` (agent turns also carry pin metadata).
+Every branch ends with `done` = `{chat_id, persisted: true, title}`, plus `pinned_studies` and `pinned_study_meta` on a pin turn and on an agent turn that produced segments. The pin and report branches save the user and assistant messages together at the end. The normal branch saves the assistant message after the agent finishes; on a Stop (the client disconnects) or an exception it saves whatever partial text and segments it has.
 
 Exceptions inside the generator are logged and surfaced as an `error` event carrying `friendly_llm_error(e, model)`. Because headers are already sent, the HTTP status stays 200.
 
@@ -543,11 +583,11 @@ Note that the project studies used for context come from `get_project_studies_on
 
 ### api_pin_project_chat_study
 
-`POST /api/projects/<project_id>/chats/<chat_id>/pinned/<int:study_id>` — session + CSRF. **404** if the chat is not found. Returns `{"ok": true, "pinned_studies": [...]}` with the full post-pin list. Validation and the 10-pin cap live in `_pin_studies_validated`. (`backend/routes/chat_routes.py :: api_pin_project_chat_study`)
+`POST /api/projects/<project_id>/chats/<chat_id>/pinned/<int:study_id>` — session + CSRF. **404** if the chat is not found. Validation and the 10-pin cap live in `_pin_studies_validated`; the answer is built by `backend/helpers/request_utils.py :: pin_response`. A pin that lands returns `{"ok": true, "invalid": [], "rejected": [], "pinned_studies": [...], "pinned_study_meta": [...]}` with the full post-pin list. One that doesn't returns **409** with `ok: false`, the same lists and an `error`: `"Study <id> is not part of this workspace, is private, not found, or has no accessible data"` for an invalid study, or `"Pin limit reached (10 studies per chat)"` at the cap. (`backend/routes/chat_routes.py :: api_pin_project_chat_study`)
 
 ### api_unpin_project_chat_study
 
-`DELETE /api/projects/<project_id>/chats/<chat_id>/pinned/<int:study_id>` — session + CSRF. **404** if the chat is not found. Returns `{"ok": true, "pinned_studies": [...]}`. (`backend/routes/chat_routes.py :: api_unpin_project_chat_study`)
+`DELETE /api/projects/<project_id>/chats/<chat_id>/pinned/<int:study_id>` — session + CSRF. **404** if the chat is not found. Returns `{"ok": true, "pinned_studies": [...], "pinned_study_meta": [...]}`. (`backend/routes/chat_routes.py :: api_unpin_project_chat_study`)
 
 ---
 
@@ -555,7 +595,7 @@ Note that the project studies used for context come from `get_project_studies_on
 
 ### api_list_global_chats
 
-`GET /api/global-chats` — session. Returns `{"chats": [...]}` for `g.user_id`. (`backend/routes/global_chat_routes.py :: api_list_global_chats`)
+`GET /api/global-chats[?include_archived=1]` — session. Returns `{"chats": [...]}` for `g.user_id`, pinned chats first; archived chats are left out unless `include_archived` is `1` or `true`. (`backend/routes/global_chat_routes.py :: api_list_global_chats`)
 
 ### api_create_global_chat
 
@@ -565,47 +605,61 @@ Note that the project studies used for context come from `get_project_studies_on
 
 `GET /api/global-chats/<chat_id>` — session. Returns the chat with `messages` (including persisted `ui_payload`) and `pinned_studies`. **404** if not found. (`backend/routes/global_chat_routes.py :: api_get_global_chat`)
 
+### api_update_global_chat
+
+`PATCH /api/global-chats/<chat_id>` — session + CSRF. The global-chat twin of [`api_update_chat`](#api_update_chat): any of `{"title", "pinned", "archived"}`, the same **400** cases, **404** `{"error": "Chat not found"}` for an unknown or unowned chat, and `{"chat_id", …}` plus the fields sent. (`backend/routes/global_chat_routes.py :: api_update_global_chat`)
+
 ### api_delete_global_chat
 
 `DELETE /api/global-chats/<chat_id>` — session + CSRF. Returns `{"ok": true}` unconditionally. (`backend/routes/global_chat_routes.py :: api_delete_global_chat`)
+
+### api_move_global_chat_to_project
+
+`POST /api/global-chats/<chat_id>/move-to-project` — session + CSRF. Body `{"project_id": "<target>"}`; missing → **400** `{"error": "project_id is required"}`. The mirror of [`api_remove_chat_from_project`](#api_remove_chat_from_project): one transaction moves the chat, its messages, pins, temporary aggregation and chat exports into the project, keeping its `chat_id`, with the same loss of `model_transcript` and compaction state (TKT-111). **404** `{"error": "Chat or workspace not found"}` when the chat or the target project isn't the caller's. Returns the new project chat, as `api_get_chat` would (`backend/store/chat_move.py :: move_global_chat_to_project`). (`backend/routes/global_chat_routes.py :: api_move_global_chat_to_project`)
 
 ### api_global_chat_message_stream
 
 `POST /api/global-chats/<chat_id>/message/stream` — session + CSRF. **SSE.**
 
-The second streaming endpoint, and the most branch-heavy handler in the codebase. Request:
+The second streaming endpoint. Request:
 
 ```json
-{ "message": "find shotgun studies of soil", "model": "qwen3",
-  "deep_search": false, "selected_studies": [],
+{ "message": "find shotgun studies of soil", "model": "minimax-m2",
+  "deep_search": false,
   "report_study_id": null, "pin_study_ids": null }
 ```
 
 Shares `parse_chat_stream_body` with the project stream, so the same **400** cases apply; **404** for an unknown chat.
 
 Both streams also accept `"force_tool": {"name", "args", "text"}`, sent by the study slash commands (`/preps`, `/graph`, …). `parse_force_tool` validates it, and **400** covers:
-- the name isn't a study tool the chat offers;
-- an arg isn't that tool's own;
-- `text` is over 500 characters;
-- it is combined with `report_study_id` / `pin_study_ids`.
+- it isn't a JSON object;
+- it is combined with `report_study_id` / `pin_study_ids`;
+- it serializes to more than 2048 bytes;
+- the name isn't a study tool the chat offers, or is `resolve_study` (the server runs that one itself);
+- `args` isn't an object, or holds an arg that isn't that tool's own;
+- `text` isn't a string, or is over 500 characters;
+- `args.study_id` isn't an integer.
 
 See [`05-agent.md`](05-agent.md#slash-commands-force-a-tool-added-2026-10).
 
-Pinned context is built once up front (emitting a `pinned_reports` step) when pinned studies exist. The pin and report branches behave as in the project stream, differing only in scope (`SCOPE_GLOBAL`) and in passing `GLOBAL_CHAT_SYSTEM_PROMPT`.
+Like the project stream, the route hands the turn to `backend/helpers/chat_turn.py :: stream_chat_turn`, with `SCOPE_GLOBAL`, `TOOL_SCHEMAS` and `GLOBAL_CHAT_SYSTEM_PROMPT`. The pin and report branches behave as in the project stream, except that there is no `report_guard`, so `/report` isn't limited to member studies (a non-public study still gets only a "no accessible data" step). In the normal branch the user's message is saved first, and only then does the route's `build_context` run, building pinned context (a `pinned_reports` step) when the chat has pinned studies.
 
-The normal branch always delegates to `stream_agent` with `TOOL_SCHEMAS`, translating its events onto the wire: `agent_start`, `token`, `segment_tool_call {name, label, args}`, and `segment_tool_result {name, label, detail, ui_payload}`. In parallel the handler accumulates a `segments_list` — text runs are flushed into `{"type": "text", ...}` entries whenever a tool call interrupts them, and each tool segment is matched back to its result by scanning for the first not-yet-`done` segment with the same `name`. On completion the segments are frozen into the persisted `ui_payload`:
+`stream_chat_turn` translates `stream_agent`'s events onto the wire: `agent_start`, `token`, `segment_tool_call {name, label, args}`, and `segment_tool_result {name, label, detail, ui_payload}`, plus `step_start` / `step_done` (history compaction, retries, forced synthesis) and `context_usage`. In parallel it accumulates a segments list — text runs are flushed into `{"type": "text", ...}` entries whenever a tool call interrupts them, and each tool segment is matched back to its result by scanning for the first not-yet-`done` segment with the same `name`. On completion the segments are frozen into the persisted `ui_payload`, with the turn's wall time in whole seconds (the chat's "Worked for Ns"):
 
 ```json
-{ "kind": "agent_segments", "segments": [ {"type": "text"}, {"type": "tool"} ] }
+{ "kind": "agent_segments", "segments": [ {"type": "text"}, {"type": "tool"} ], "elapsed_s": 14 }
 ```
 
 That matching-by-name rule is worth noting: if the same tool is called twice concurrently, results attach to the earliest open segment rather than to the specific invocation.
 
-Agent turns re-read the pin list in `done` so the frontend can sync tool-triggered pins.
+`done` carries the chat's current title, so the sidebar can show an auto-title. An agent turn that produced segments also re-reads the pin list, so the frontend can sync tool-triggered pins:
 
 ```json
-{ "chat_id": "a1b2c3d4", "persisted": true, "pinned_studies": [10317] }
+{ "chat_id": "a1b2c3d4", "persisted": true, "title": "Shotgun soil studies",
+  "pinned_studies": [10317], "pinned_study_meta": [ { "study_id": 10317, "...": "..." } ] }
 ```
+
+The assistant message is saved after the agent finishes, with that `ui_payload` and the turn's tool transcript. On a Stop (the client disconnects) or an exception, whatever text and segments have accumulated are saved as a partial turn.
 
 Errors surface as an `error` event with `friendly_llm_error(e, model)`. Full event payload documentation lives in `appendix-c-agent-tools-and-sse.md`.
 
@@ -613,11 +667,11 @@ Errors surface as an `error` event with `friendly_llm_error(e, model)`. Full eve
 
 ### api_pin_global_chat_study
 
-`POST /api/global-chats/<chat_id>/pinned/<int:study_id>` — session + CSRF. **404** if the chat is not found. Returns `{"ok": true, "pinned_studies": [...]}`. (`backend/routes/global_chat_routes.py :: api_pin_global_chat_study`)
+`POST /api/global-chats/<chat_id>/pinned/<int:study_id>` — session + CSRF. **404** if the chat is not found. Otherwise answers exactly as [`api_pin_project_chat_study`](#api_pin_project_chat_study) does — `{ok: true, invalid, rejected, pinned_studies, pinned_study_meta}`, or **409** with `ok: false` and an `error` (`"Study <id> is private, not found, or has no accessible data"`, or the pin limit). (`backend/routes/global_chat_routes.py :: api_pin_global_chat_study`)
 
 ### api_unpin_global_chat_study
 
-`DELETE /api/global-chats/<chat_id>/pinned/<int:study_id>` — session + CSRF. **404** if the chat is not found. Returns `{"ok": true, "pinned_studies": [...]}`. (`backend/routes/global_chat_routes.py :: api_unpin_global_chat_study`)
+`DELETE /api/global-chats/<chat_id>/pinned/<int:study_id>` — session + CSRF. **404** if the chat is not found. Returns `{"ok": true, "pinned_studies": [...], "pinned_study_meta": [...]}`. (`backend/routes/global_chat_routes.py :: api_unpin_global_chat_study`)
 
 ---
 
@@ -649,7 +703,7 @@ Errors surface as an `error` event with `friendly_llm_error(e, model)`. Full eve
 
 Body `{"study_id", "study_title", "data_types", "num_samples"}`. Missing `study_id` → **400**; a non-integer one → **400** `{"error": "study_id must be an integer"}`. A study that isn't public → **404** `{"error": "Study not found or not public"}` (TKT-043 — any verified Qiita user can reach this). Unknown/unowned workspace → **404**. At the 5-study cap → **400** `{"error": "Workspace already has 5 studies (maximum)"}`. Success returns `{"studies": [...]}` with status **201**. (`backend/routes/merge_routes.py :: add_study_to_merge_workspace`)
 
-**Every merge route below that resolves artifacts** — `validate_merge_workspace`, `get_workspace_samples`, `get_workspace_study_samples`, `submit_merge_job` — gets them from `helpers/merge_helpers.py :: _get_artifacts`, which returns only the **public artifacts of a public study** (`[]` for a study that is no longer public). A chosen artifact that isn't public is therefore treated as absent.
+**Every merge route below that resolves artifacts** — `validate_merge_workspace`, `get_workspace_samples`, `get_workspace_study_samples`, `submit_merge_job` — gets them from `helpers/merge_helpers.py :: _get_artifacts`, which returns only the **public artifacts of a public study** (`[]` for a study that is no longer public), minus any artifact whose files may hold human reads and are locked for this viewer (`helpers/artifact_access.py :: locked_artifact_ids`). A chosen artifact that isn't public, or is locked, is therefore treated as absent.
 
 ### remove_study_from_merge_workspace
 
@@ -751,7 +805,7 @@ Poll `poll_merge_job` for progress. Merge execution runs a local `conda run` and
 
 ## Artifacts
 
-**Visibility rule (TKT-043, 2026-10-12).** Every signed-in Qiita user reaches these routes, and QiitaExplore does not resolve per-user Qiita permissions, so they serve only **public artifacts of public studies**. Visibility is per artifact: a public study can hold private, sandboxed or archived artifacts. `helpers/qiita_fetch.py :: public_artifact_ids(study_id)` reads the public artifact ids live (empty for a non-public study, or when the read fails). `helpers/merge_helpers.py :: public_artifacts(study_id)` returns the artifact-graph nodes for those ids, and `_get_artifacts` filters the prep-joined artifact list to them. The sequence-file query behind `download_fastq_manifest` and the Sample Aggregation export (`helpers/fastq_manifest.py :: _FILES_FROM`) joins only public artifacts.
+**Visibility rule (TKT-043, 2026-10-12).** Every signed-in Qiita user reaches these routes, and QiitaExplore does not resolve per-user Qiita permissions, so they serve only **public artifacts of public studies**. Visibility is per artifact: a public study can hold private, sandboxed or archived artifacts. `helpers/qiita_fetch.py :: public_artifact_ids(study_id)` reads the public artifact ids live (empty for a non-public study, or when the read fails). `helpers/merge_helpers.py :: public_artifacts(study_id)` returns the artifact-graph nodes for those ids (a node whose files are locked for this viewer comes back without them, marked `files_locked`), and `_get_artifacts` filters the prep-joined artifact list to those ids, dropping the locked artifacts entirely. The sequence-file query behind `download_fastq_manifest` and the Sample Aggregation export (`helpers/fastq_manifest.py :: _FILES_FROM`) joins only public artifacts.
 
 ### get_artifact_samples
 
@@ -818,7 +872,7 @@ A sample in scope only by prep membership (no matching file) shows `fastq: null`
 
 ### api_set_study_file_filter
 
-`PATCH /api/aggregations/<aggregation_id>/studies/<int:study_id>` — body `{"file_filter": {"data_types": [...], "processing": [...], "artifacts": [...]}}`, that study's whole filter (omitted keys and empty lists mean any). Returns the full aggregation (`store/aggregation_crud.py :: set_study_file_filter`). **400** when `file_filter` is missing or malformed (unknown key, a non-list, an empty or >200-char string, or >50 items per list; duplicates are dropped and lists sorted); **404** when the aggregation is unknown/unowned or the study is not in it. Re-adding a study keeps its filter.
+`PATCH /api/aggregations/<aggregation_id>/studies/<int:study_id>` — body `{"file_filter": {"data_types": [...], "processing": [...], "artifacts": [...]}}`, that study's whole filter (omitted keys and empty lists mean any). Returns the full aggregation (`store/aggregation_crud.py :: set_study_file_filter`). **400** when `file_filter` is missing or malformed (unknown key, a non-list, an empty or >200-char string, or more than 50 items in `data_types` or `processing` — `artifacts` allows up to 5,000, since a chat aggregation can store a data type's whole artifact set; duplicates are dropped and lists sorted); **404** when the aggregation is unknown/unowned or the study is not in it. Re-adding a study keeps its filter.
 
 ### api_aggregation_file_facets
 
@@ -866,7 +920,7 @@ Two narrowing passes, both driven by the study's saved `file_filter`. First **sc
 
 **Rows.** A row is one `(sample, artifact)` pair under the study's filter (`helpers/aggregation_rows.order_rows`); `prep_id` is its artifact's prep (`artifact_preps`). A sample with no file under the filter is one placeholder row (`artifact_id: null`, `file: null`, `selected: false`, never checkable; `prep_ids` lists its member preps). `selected` is per row. `total`, `offset`/`limit` and `with_files` count rows. `sort` orders rows by `prep_id` or `artifact_id` (rows with none last either way; ties keep files-first / id order). `group=prep` clusters rows under their prep, ascending (a placeholder goes under each member prep that passes the Data type filter, else `prep_id: null` = "No prep"), `groups` carries each group's header data, `sort=prep` orders the groups and `sort=artifact` the rows inside them.
 
-Paging happens in **Python**, not SQL, for the same reason. `with_files` is the count of file rows (in-scope samples) **within the `q`-filtered set, before `show` narrows it** — it is the fixed "N" for the tab's "With files (N)" toggle regardless of which `show` value is currently selected. Per row, `fastq`/`fasta` are under the full filter; `data_types` is prep membership **∪** file data types, unfiltered, so the tab can show every type the sample belongs to (dimmed when the current filter excludes it); `file_data_types` is the subset that has an actual per-sample file, for solid-vs-outline chip styling — a type in `data_types` but not `file_data_types` means "this sample is in a prep of that type, but Qiita has no per-sample sequence file for it" (e.g. a 16S study with only `Demultiplexed`/`BIOM` artifacts); `processing` lists the steps of the sample's files, unfiltered. `columns` are up to four display columns picked from the study's own metadata column list (`helpers/study_samples.display_columns`, memoized per worker for an hour); the full field set of one sample is `GET /api/studies/<sid>/samples/<sample_id>`. **404** if the study is not in the aggregation; **400** on a non-integer offset/limit.
+Paging happens in **Python**, not SQL, for the same reason. `with_files` is the count of file rows (in-scope samples) **within the `q`-filtered set, before `show` narrows it** — it is the fixed "N" for the tab's "With files (N)" toggle regardless of which `show` value is currently selected. Per row, `fastq`/`fasta` are under the full filter. The type and step fields describe the row, not the whole sample (`backend/routes/aggregation_routes.py :: api_aggregation_study_samples`): a file row has `data_types` and `file_data_types` both `[<its artifact's data type>]` and `processing: [<its artifact's step>]`; a placeholder row has `data_types` = the sample's prep-membership types, `file_data_types: []` and `processing: []` — "this sample is in a prep of that type, but has no per-sample sequence file under the filter" (e.g. a 16S study with only `Demultiplexed`/`BIOM` artifacts). `columns` are up to four display columns picked from the study's own metadata column list (`helpers/study_samples.display_columns`, memoized per worker for an hour); the full field set of one sample is `GET /api/studies/<sid>/samples/<sample_id>`. **404** if the study is not in the aggregation; **400** on a non-integer offset/limit.
 
 ### api_set_aggregation_rows
 
@@ -891,7 +945,7 @@ Behaviors that are easy to misread from the route names alone:
 - **One Anthropic key for everyone.** `api_get_settings` reports a single server-wide key; since 2026-10-12 there is no route that writes it (TKT-042). Per-user keys are TKT-102.
 - **Artifact routes are public-only, not owner-scoped.** Since 2026-10-12 they serve only public artifacts of public studies (TKT-043); artifacts are not owned by QiitaExplore users, so there is no ownership check. The download's path safety is still a blocklist of forbidden roots rather than an allowlist of permitted ones.
 - **Validate and submit disagree.** `validate_merge_workspace` runs `check_namespace_compatibility(..., explicit_only=True)`; `submit_merge_job` runs it without that flag. A green validate does not guarantee a successful submit.
-- **`str(e)` leaks into responses.** `api_study_detail`, `search`, `api_first_studies`, `api_sample_detail`, and `get_artifact_samples` return raw exception text in 500 bodies.
+- **`str(e)` leaks into responses.** `api_study_detail`, `search`, `api_search_facets`, `api_first_studies`, `api_sample_detail`, and `get_artifact_samples` return raw exception text in 500 bodies.
 
 ---
 
